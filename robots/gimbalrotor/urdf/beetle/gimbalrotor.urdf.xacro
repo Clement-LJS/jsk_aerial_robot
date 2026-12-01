@@ -569,17 +569,17 @@
     ## passive hand link
     <link name="roll_joint_asm_link">
       <inertial>
-        <origin xyz="${roll_joint_asm_offset_x_inrollyaw + 0.02057} 0.00000 -0.03110"/>
-        <mass value="0.28288"/>
+        <origin xyz="${roll_joint_asm_offset_x_inrollyaw + 0.04887} 0.00000 0.01907"/>
+        <mass value="0.26515"/>
         <inertia
-          ixx="0.0003391" ixy="0.000000011" ixz="-0.0000543"
-          iyy="0.0004986" iyz="-0.00000003"
-          izz="0.0002507"/>
+          ixx="0.0002185" ixy="0.00000001" ixz="0.0001245"
+          iyy="0.0006294" iyz="0.000000002"
+          izz="0.0005068"/>
       </inertial>
       <visual>
         <origin xyz="${roll_joint_asm_offset_x_inrollyaw} 0 0" rpy="0 0 0"/>
         <geometry>
-          <mesh filename="package://gimbalrotor/urdf/beetle/mesh/roll_joint_asm_roll_yaw.STL" scale="0.001 0.001 0.001"/>
+          <mesh filename="package://gimbalrotor/urdf/beetle/mesh/roll_joint_asm_roll_yaw_v2.STL" scale="0.001 0.001 0.001"/>
         </geometry>
       </visual>
       <collision>
@@ -911,7 +911,7 @@
 
 
   <xacro:if value="$(arg use_roll_yaw_joint)">
-    <joint name="pitchpipe_joint" type="fixed">
+    <joint name="yawpipe_joint" type="fixed">
       <child link="yaw_pipe_link"/>
       <parent link="base_link"/>
       <origin xyz="-0.05918 0 0.01700" rpy="0 0 ${pi}"/>
@@ -953,7 +953,7 @@
       <limit effort="10.0" lower="${-pi/2}" upper="${pi/2}" velocity="0.1"/>
       <parent link="roll_joint_asm_link"/>
       <child link="roll_hand_link"/>
-      <origin rpy="0 0 0" xyz="0.008 0 -0.068"/>
+      <origin rpy="0 0 0" xyz="0.0495 0 0"/>
       <axis xyz="1 0 0"/>
       <dynamics damping="0.02" friction="0.0"/>
     </joint>
