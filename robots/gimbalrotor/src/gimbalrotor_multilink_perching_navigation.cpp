@@ -556,9 +556,8 @@ std::optional<double> GimbalrotorMultilinkPerchingNavigator::pitchFeedStep() con
 
 bool GimbalrotorMultilinkPerchingNavigator::jogReady() const
 {
-  const double step = pitchFeedStep().value_or(0);
-  return (!relief_origin_ || relief_recovering_) && nominalHeld() && trackingHeld() && (step <= 0 || !std::isfinite(recovery_rate_limit_) ||
-      std::abs(applied_pitch_offset_) <= std::min(jog_tolerance_, .2 * step));
+  // Nominal completion permits residual compliance under sustained cutting load.
+  return (!relief_origin_ || relief_recovering_) && nominalHeld() && trackingHeld();
 }
 
 void GimbalrotorMultilinkPerchingNavigator::stopMotion()

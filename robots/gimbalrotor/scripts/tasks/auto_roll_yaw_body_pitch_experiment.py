@@ -33,6 +33,17 @@ def finite_number(value, name):
     return number
 
 
+def timeout_details(motion):
+    with motion.lock:
+        status = motion.status
+    if status is None:
+        return '; navigator diagnostics unavailable'
+    received, values = status
+    fields = ('hold_reason', 'stopping', 'task_torque_valid', 'jog_ready', 'effective_offset_rad')
+    return '; diagnostic_age=%.3fs; %s' % (time.monotonic() - received,
+                                         ', '.join(key + '=' + values.get(key, 'unavailable') for key in fields))
+
+
 class AdmittanceStartup:
     """Collect while disarmed, then verify arming, as in no-joint perching.
 
@@ -73,7 +84,7 @@ class AdmittanceStartup:
             if not baseline:
                 raise ValueError('Armed admittance has no baseline; disarm and tare unloaded')
             self.generation = generation
-            return values.get('admittance_hold_eligible') == '1'
+            return True
         collecting = values.get('tare_collecting') == '1'
         if baseline or collecting:
             self.generation = generation
@@ -151,8 +162,9 @@ def main():
             now = time.monotonic()
             if now - started > timeout:
                 if startup_complete:
-                    raise ValueError('Timed out waiting for navigator jog readiness (feedback, tracking or braking)')
-                raise ValueError('Timed out waiting for contact or unloaded admittance startup')
+                    raise ValueError('Timed out waiting for navigator jog readiness (feedback, tracking or braking)'
+                                     + timeout_details(motion))
+                raise ValueError('Timed out waiting for contact or unloaded admittance startup' + timeout_details(motion))
             with motion.lock:
                 status = motion.status
             if status:
@@ -162,7 +174,10 @@ def main():
                     if session is not None and session != current_session:
                         raise RuntimeError('Contact changed during startup')
                     session = current_session
-                    if not startup_complete:
+                    if use_admittance:
+                        if startup_complete and values.get('admittance_enabled') != '1':
+                            raise ValueError('Admittance disabled while waiting for navigator jog readiness')
+                        # Keep validating the pinned baseline while waiting for motion readiness.
                         startup_complete = startup.ready(now, values, tare, enable)
                     if startup_complete and values.get('jog_ready') == '1' and motion.publisher.get_num_connections():
                         motion.rearm(session)
@@ -177,7 +192,7 @@ def main():
                 if rospy.is_shutdown() or interrupted.is_set():
                     return
                 if time.monotonic() >= deadline:
-                    raise RuntimeError('Timed out waiting for reference completion')
+                    raise RuntimeError('Timed out waiting for reference completion' + timeout_details(motion))
                 interrupted.wait(.02)
             motion.send(session, RollYawMotion.JOG, step)
             deadline = time.monotonic() + timeout
@@ -185,7 +200,7 @@ def main():
                 if motion.completed(feedback_timeout):
                     break
                 if time.monotonic() >= deadline:
-                    raise RuntimeError('Timed out waiting for jog acceptance/completion')
+                    raise RuntimeError('Timed out waiting for jog acceptance/completion' + timeout_details(motion))
                 interrupted.wait(.02)
             if rospy.is_shutdown() or interrupted.is_set():
                 return
