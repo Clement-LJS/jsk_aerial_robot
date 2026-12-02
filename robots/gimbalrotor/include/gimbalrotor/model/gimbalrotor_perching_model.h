@@ -91,7 +91,7 @@ public:
   virtual bool orient(const Vector& start, const Eigen::Matrix3d& target, const std::vector<bool>& moving, Vector& result) const;
   virtual bool pitch(const Vector& start, double angle, const std::vector<bool>& moving, Vector& result) const;
   bool dynamics(perching_dynamics::MultilinkModel& result, std::string& reason) const;
-  bool allowed(const Vector& q, double max_tilt, double min_pitch, double max_pitch) const;
+  bool allowed(const Vector& q, double max_tilt, double min_pitch, double max_pitch, State* state = nullptr) const;
   // World wrench at the body-attached CoG, mapped by virtual work at q.
   bool effort(const Vector& q, const Vector& rate, const Vector& acceleration, const Vector& joint_effort,
               Eigen::Matrix<double, 6, 1>& wrench) const;

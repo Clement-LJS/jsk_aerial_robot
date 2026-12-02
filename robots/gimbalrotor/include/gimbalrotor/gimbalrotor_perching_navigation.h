@@ -100,7 +100,7 @@ public:
   double appliedPitchOffsetRate() const { return applied_offset_rate_; }
   double referenceTimeStep() const { return cycle_dt_; }
   virtual bool applyPerchingReference(double pitch_offset, double rate, double acceleration,
-                                     double forward_rate_limit = INFINITY, double recovery_rate_limit = INFINITY);
+                                     double forward_rate_limit = INFINITY, double recovery_rate_limit = INFINITY, bool load_valid = false);
   virtual void publishDiagnostics();
 
 protected:

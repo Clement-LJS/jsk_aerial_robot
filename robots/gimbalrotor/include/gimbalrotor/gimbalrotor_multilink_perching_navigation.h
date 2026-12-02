@@ -52,7 +52,7 @@ public:
   bool trackingHeld() const override;
   std::optional<double> pitchFeedStep() const override;
   bool applyPerchingReference(double pitch_offset, double rate, double acceleration,
-                             double forward_rate_limit = INFINITY, double recovery_rate_limit = INFINITY) override;
+                             double forward_rate_limit = INFINITY, double recovery_rate_limit = INFINITY, bool load_valid = false) override;
   void holdAppliedReference();
   void publishDiagnostics() override;
 
@@ -85,7 +85,7 @@ private:
   perching_servo::Sample servoSample(const Sample* synchronized = nullptr) const;
   bool servoModel(double, KDL::Frame&, KDL::Vector&) const;
   void publishApplied();
-  bool candidateAllowed(const Vector&, double) const;
+  bool candidateAllowed(const Vector&, double, Reference&) const;
 
   std::vector<bool> moving_;
   std::map<std::string, int> coordinate_map_;
@@ -125,6 +125,7 @@ private:
   double jog_tolerance_ = .00174533;
   double forward_rate_limit_ = INFINITY, recovery_rate_limit_ = INFINITY;
   std::optional<Vector> relief_origin_;
+  bool relief_recovering_ = false;
   gimbalrotor::RollYawMotionConstPtr feed_request_;
   gimbalrotor::RollYawMotionConstPtr last_motion_request_;
   std_msgs::String last_motion_ack_;

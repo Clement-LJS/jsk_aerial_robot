@@ -283,9 +283,10 @@ bool GimbalrotorPerchingModel::pitch(const Vector& start, double angle, const st
   return (result.array() >= lower.array()).all() && (result.array() <= upper.array()).all();
 }
 
-bool GimbalrotorPerchingModel::allowed(const Vector& q, double max_tilt, double min_pitch, double max_pitch) const
+bool GimbalrotorPerchingModel::allowed(const Vector& q, double max_tilt, double min_pitch, double max_pitch, State* state) const
 {
-  State s;
+  State evaluated;
+  State& s = state ? *state : evaluated;
   if(!evaluate(q, s) || (q.array() < lower.array() - 1e-8).any() || (q.array() > upper.array() + 1e-8).any()) return false;
   const double pitch = std::asin(std::clamp(-s.body.linear()(2, 0), -1.0, 1.0));
   return s.body.linear()(2, 2) >= std::cos(max_tilt) && pitch >= min_pitch && pitch <= max_pitch;

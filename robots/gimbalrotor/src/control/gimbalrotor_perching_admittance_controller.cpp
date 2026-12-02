@@ -413,7 +413,7 @@ void GimbalrotorPerchingAdmittanceController::applyAdmittanceOutputToNavigator(
     else if(step < 0) forward_rate = 0;
   }
   output_accepted_ = perching_navigator_->applyPerchingReference(output.angle_offset_compliance.y(),
-      output.angular_vel_offset_compliance.y(), output.angular_acc_offset_compliance.y(), forward_rate, recovery_rate);
+      output.angular_vel_offset_compliance.y(), output.angular_acc_offset_compliance.y(), forward_rate, recovery_rate, input_valid_ && output.valid);
 }
 void GimbalrotorPerchingAdmittanceController::publishContactAdmittanceDiagnostics()
 {

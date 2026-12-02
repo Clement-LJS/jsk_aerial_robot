@@ -150,6 +150,8 @@ def main():
         while not rospy.is_shutdown() and not interrupted.is_set():
             now = time.monotonic()
             if now - started > timeout:
+                if startup_complete:
+                    raise ValueError('Timed out waiting for navigator jog readiness (feedback, tracking or braking)')
                 raise ValueError('Timed out waiting for contact or unloaded admittance startup')
             with motion.lock:
                 status = motion.status
@@ -200,7 +202,7 @@ def main():
         try:
             if not normal_exit and not rospy.is_shutdown():
                 motion.stop(wait=True)
-                rospy.loginfo('Requested brake/hold for this task.')
+                rospy.loginfo('Task cleanup finished; no further feed requests will be sent.')
         finally:
             for number, handler in handlers.items():
                 signal.signal(number, handler)

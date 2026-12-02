@@ -518,6 +518,7 @@ void GimbalrotorMultilinkPerchingNavigator::resetMotion()
   body_rate_limit_ = INFINITY;
   forward_rate_limit_ = recovery_rate_limit_ = INFINITY;
   relief_origin_.reset();
+  relief_recovering_ = false;
   feed_request_.reset();
   reference_velocity_.setZero(); reference_acceleration_.setZero();
   reference_omega_.setZero(); reference_angular_acceleration_.setZero();
@@ -556,7 +557,7 @@ std::optional<double> GimbalrotorMultilinkPerchingNavigator::pitchFeedStep() con
 bool GimbalrotorMultilinkPerchingNavigator::jogReady() const
 {
   const double step = pitchFeedStep().value_or(0);
-  return !relief_origin_ && nominalHeld() && trackingHeld() && (step <= 0 || !std::isfinite(recovery_rate_limit_) ||
+  return (!relief_origin_ || relief_recovering_) && nominalHeld() && trackingHeld() && (step <= 0 || !std::isfinite(recovery_rate_limit_) ||
       std::abs(applied_pitch_offset_) <= std::min(jog_tolerance_, .2 * step));
 }
 
@@ -564,6 +565,7 @@ void GimbalrotorMultilinkPerchingNavigator::stopMotion()
 {
   motion_.revoke();
   relief_origin_.reset();
+  relief_recovering_ = false;
   // Brake from the accepted reference and retire pending servo destinations.
   destination_ = nominal_; body_destination_ = body_progress_;
   rezero_active_ = false;
@@ -718,6 +720,8 @@ void GimbalrotorMultilinkPerchingNavigator::motionCallback(const gimbalrotor::Ro
           if(why.empty())
           {
             feed_request_ = msg;
+            relief_origin_.reset();
+            relief_recovering_ = false;
             destination_ = goal;
             body_rate_limit_ = std::min(rate, rate_limit_);
             body_target_valid_ = velocity_active_ = stopping_ = rezero_ready_ = false;
@@ -946,7 +950,7 @@ void GimbalrotorMultilinkPerchingNavigator::advanceNominal(double dt)
     proposed_rate_ = (proposed_ - nominal_) / dt;
     destination_ = nominal_;
   }
-  else followCoordinates(relief_origin_ ? *relief_origin_ : destination_, dt);
+  else followCoordinates(relief_origin_ && !relief_recovering_ ? *relief_origin_ : destination_, dt);
   proposal_valid_ = model_->allowed(proposed_, max_tilt_, min_body_pitch_, max_body_pitch_);
   if(!proposal_valid_) status_ = "nominal proposal outside mechanism/body bounds";
 }
@@ -974,7 +978,8 @@ void GimbalrotorMultilinkPerchingNavigator::followCoordinates(const Vector& goal
     if(angular_scale > 1e-12)
     {
       speed = std::min(speed, body_rate_limit_ / angular_scale);
-      if(pitchFeedStep().value_or(0) > 0 && !relief_origin_) speed = std::min(speed, forward_rate_limit_ / angular_scale);
+      if(pitchFeedStep().value_or(0) > 0 && (!relief_origin_ || relief_recovering_))
+        speed = std::min(speed, forward_rate_limit_ / angular_scale);
       acceleration = std::min(acceleration, acceleration_limit_ / angular_scale);
     }
     // A single path speed keeps the joint contributions coordinated; retain braking margin.
@@ -1009,23 +1014,21 @@ void GimbalrotorMultilinkPerchingNavigator::followCoordinates(const Vector& goal
   }
 }
 
-bool GimbalrotorMultilinkPerchingNavigator::candidateAllowed(const Vector& q, double dt) const
+bool GimbalrotorMultilinkPerchingNavigator::candidateAllowed(const Vector& q, double dt, Reference& state) const
 {
-  if(!model_->allowed(q, max_tilt_, min_body_pitch_, max_body_pitch_)) return false;
+  if(!model_->allowed(q, max_tilt_, min_body_pitch_, max_body_pitch_, &state)) return false;
   if(applied_stamp_ == 0) return true;
   if(dt <= 0) return (q - applied_).norm() < 1e-8;
   const Vector rate = (q - applied_) / dt;
   if((rate.cwiseAbs().array() > model_->velocity.array() + 1e-6).any() ||
       ((rate - applied_rate_).cwiseAbs().array() > model_->acceleration.array() * dt + 1e-5).any()) return false;
-  Reference state;
-  if(!model_->evaluate(q, state)) return false;
   const Eigen::Vector3d velocity = (state.cog.translation() - applied_state_.cog.translation()) / dt;
   return velocity.norm() <= cog_speed_limit_ + 1e-6 &&
       (velocity - reference_velocity_).norm() <= cog_acceleration_limit_ * dt + 1e-5;
 }
 
 bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_offset, double rate, double acceleration,
-    double forward_rate_limit, double recovery_rate_limit)
+    double forward_rate_limit, double recovery_rate_limit, bool load_valid)
 {
   std::lock_guard<std::recursive_mutex> lock(perching_state_mutex_);
   if(navi_state_ != HOVER_STATE || force_landing_flag_ || !std::isfinite(pitch_offset) || !std::isfinite(rate) || !std::isfinite(acceleration)) return false;
@@ -1062,11 +1065,22 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
   if(fresh) status_ = "tracking accepted reference";
   const double feed_step = pitchFeedStep().value_or(0);
   const bool cutting_feed = feed_step > 0 && std::isfinite(recovery_rate_limit) && !stopping_;
-  const double recovery_tolerance = std::min(jog_tolerance_, .2 * std::abs(feed_step));
-  // Use the existing completion tolerance; spring recovery need not reach exact zero.
-  if(!cutting_feed || (fresh && rate >= 0 && pitch_offset >= -recovery_tolerance &&
-      applied_pitch_offset_ >= -recovery_tolerance)) relief_origin_.reset();
-  const bool retreat = cutting_feed && pitch_offset < 0 && rate < 0;
+  if(!cutting_feed) { relief_origin_.reset(); relief_recovering_ = false; }
+  if(fresh && load_valid && relief_origin_)
+  {
+    if(relief_recovering_ && forward_rate_limit <= 0)
+    {
+      // A new upper-band overload gets a new measured origin, not every negative offset sample.
+      relief_origin_.reset();
+      relief_recovering_ = false;
+    }
+    else if(!relief_recovering_ && forward_rate_limit > 0 &&
+        (forward_rate_limit >= rate_limit_ ||
+         ((nominal_ - *relief_origin_).norm() < 1e-5 && nominal_rate_.norm() < 1e-6)))
+      relief_recovering_ = true;
+  }
+  const bool retreat = cutting_feed && load_valid && !relief_recovering_ &&
+      ((pitch_offset < 0 && rate < 0) || forward_rate_limit <= 0);
   if(fresh && applied_stamp_ > 0 && retreat && !relief_origin_)
   {
     const Eigen::Matrix3d nominal_body = applied_state_.body.linear() *
@@ -1078,6 +1092,13 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
     if(model_->orient(nominal_, target, moving_, origin) && model_->allowed(origin, max_tilt_, min_body_pitch_, max_body_pitch_))
       relief_origin_ = origin;
   }
+  // Reserve forward speed for compliant recovery before advancing the nominal planner.
+  if(std::isfinite(forward_rate_limit) && applied_stamp_ > 0 && cycle_dt_ > 0)
+  {
+    double offset = pitch_offset, recovery_rate = rate, recovery_acceleration = acceleration;
+    if(limitPitchOffset(offset, recovery_rate, recovery_acceleration, recovery_rate_limit, 0))
+      forward_rate_limit_ = std::max(0.0, forward_rate_limit - std::max(0.0, recovery_rate));
+  }
   // Advance the nominal planner once; all correction previews below are read-only.
   if(applied_stamp_ > 0 && fresh && cycle_dt_ > 0 && (!retreat || relief_origin_)) advanceNominal(cycle_dt_);
   if(applied_stamp_ > 0 && !proposal_valid_) restoreNominal();
@@ -1085,18 +1106,27 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
   Vector nominal = planned_nominal;
   Vector candidate;
   Reference state;
+  std::optional<Reference> planned_origin, held_origin;
+  std::optional<double> held_offset_checked;
   const bool correcting = pitch_offset != 0 || rate != 0 || acceleration != 0 ||
       applied_pitch_offset_ != 0 || applied_offset_rate_ != 0 || std::isfinite(forward_rate_limit_);
   const double acceleration_limit = std::min(acceleration_limit_, pitch_offset_acceleration_limit_);
-  auto preview = [&](double& offset, double& offset_rate, double& offset_acceleration)
+  auto preview = [&](double offset, double offset_rate, double offset_acceleration)
   {
     candidate = nominal;
-    Reference origin;
+    const bool held = (nominal - nominal_).norm() <= 1e-12;
     double positive_rate = recovery_rate_limit_, forward_rate = INFINITY;
     if(correcting)
     {
-      if(!model_->evaluate(nominal, origin)) return false;
-      if(std::isfinite(forward_rate_limit_) && applied_stamp_ > 0)
+      auto& cached_origin = held ? held_origin : planned_origin;
+      if(!cached_origin)
+      {
+        Reference origin;
+        if(!model_->evaluate(nominal, origin)) return false;
+        cached_origin = origin;
+      }
+      const Reference& origin = *cached_origin;
+      if(std::isfinite(forward_rate_limit) && applied_stamp_ > 0)
       {
         const Eigen::Vector3d axis = origin.body.linear().col(1);
         const Eigen::Vector3d previous_omega = applied_state_.cog.linear() * reference_omega_;
@@ -1104,18 +1134,19 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
             perching_geometry::expSO3(-Eigen::Vector3d::UnitY() * applied_pitch_offset_);
         const double nominal_rate = axis.dot(perching_geometry::logSO3(origin.body.linear() * previous_nominal.transpose())) / cycle_dt_;
         // Share the forward budget between nominal travel and recovery, with bounded braking.
-        forward_rate = std::max(forward_rate_limit_, axis.dot(previous_omega) - acceleration_limit_ * cycle_dt_);
+        forward_rate = std::max(forward_rate_limit, axis.dot(previous_omega) - acceleration_limit_ * cycle_dt_);
         positive_rate = std::min(positive_rate, forward_rate - nominal_rate);
       }
       if(applied_stamp_ > 0 && !limitPitchOffset(offset, offset_rate, offset_acceleration,
           positive_rate, std::isfinite(recovery_rate_limit_) ? 0 : INFINITY)) return false;
+      // A repeated held pose has the same physical checks in this cycle.
+      if(held && held_offset_checked && *held_offset_checked == offset) return false;
+      if(held) held_offset_checked = offset;
       if(offset != 0 && !model_->orient(nominal,
           origin.body.linear() * perching_geometry::expSO3(Eigen::Vector3d::UnitY() * offset), moving_, candidate)) return false;
     }
     // These checks bound the combined nominal + compliant joint/CoG motion.
-    if(!candidateAllowed(candidate, cycle_dt_)) return false;
-    if(correcting && offset == 0) state = origin;
-    else if(!model_->evaluate(candidate, state)) return false;
+    if(!candidateAllowed(candidate, cycle_dt_, state)) return false;
     if((correcting || std::isfinite(body_rate_limit_)) && applied_stamp_ > 0)
     {
       const Eigen::Vector3d omega_world = perching_geometry::logSO3(state.body.linear() * applied_state_.body.linear().transpose()) / cycle_dt_;
@@ -1127,6 +1158,8 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
       if(speed > rate_limit_ + 1e-6 || change > acceleration_limit_ * cycle_dt_ + 1e-6) return false;
       if(pitch_axis.dot(omega_world) > forward_rate + 1e-6) return false;
     }
+    // Rejected trials never alter the proposal used by another preview.
+    pitch_offset = offset; rate = offset_rate; acceleration = offset_acceleration;
     return true;
   };
   const bool eligible = fresh && (applied_stamp_ == 0 || cycle_dt_ > 0) &&
@@ -1150,7 +1183,6 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
         if(feasible) restoreNominal();
       }
       if(!feasible) continue;
-      pitch_offset = next_offset; rate = next_rate; acceleration = next_acceleration;
       accepted = true;
       status_ = proposal_valid_ ? "bounded compliant step accepted" : "bounded compliant step; nominal progress held";
       break;
@@ -1190,9 +1222,11 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
       nominal_ = proposed_; nominal_rate_ = proposed_rate_;
       body_progress_ = proposed_progress_; body_rate_ = proposed_body_rate_;
       if(body_target_valid_ || velocity_active_ || stopping_) destination_ = nominal_;
-      if(stopping_ && std::abs(body_rate_) < 1e-8 && nominal_rate_.norm() < 1e-8)
-      { stopping_ = false; body_destination_ = body_progress_; destination_ = nominal_; }
     }
+    else { nominal_rate_.setZero(); body_rate_ = 0; }
+    // Accepted nominal holds also finish braking; compliance may remain armed.
+    if(stopping_ && std::abs(body_rate_) < 1e-8 && nominal_rate_.norm() < 1e-8)
+    { stopping_ = false; body_destination_ = body_progress_; destination_ = nominal_; }
     applied_stamp_ = now;
     if(positioning_)
     {
