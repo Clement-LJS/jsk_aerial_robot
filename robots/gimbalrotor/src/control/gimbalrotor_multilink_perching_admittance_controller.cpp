@@ -101,6 +101,12 @@ bool GimbalrotorMultilinkPerchingAdmittanceController::externalLoad(Eigen::Vecto
                            observer_gain_, observer_max_interval_)) observation_result_ = std::move(result);
       else observation_result_.reset();
     }
+    else if(!result->ok || (result->lock_stamp == session.lock_stamp && result->epoch == observation_epoch_))
+    {
+      // Invalid current work is a full reset, not a continuous-input output gap.
+      observer_.reset(reason_);
+      observation_result_.reset();
+    }
   }
   aerial_robot_navigation::GimbalrotorPerchingNavigator::Sample sample;
   reason_ = "awaiting fresh synchronized measured body/joints and joint effort";
@@ -132,7 +138,13 @@ bool GimbalrotorMultilinkPerchingAdmittanceController::externalLoad(Eigen::Vecto
     GimbalrotorPerchingModel::State state;
     reason_ = "invalid filtered articulated geometry";
     if(!articulated_model_->evaluate(observation_filter_.q, state))
-    { observation_result_.reset(); return false; }
+    {
+      ++observation_epoch_;
+      observation_worker_.cancel();
+      observer_.reset(reason_);
+      observation_result_.reset();
+      return false;
+    }
     const Eigen::Vector3d cog_offset_body = state.body.linear().transpose() * (state.cog.translation() - state.body.translation());
     ObservationResult input;
     input.lock_stamp = session.lock_stamp;

@@ -237,9 +237,19 @@ bool MomentumObserver::observe(const Eigen::VectorXd& p, const Eigen::VectorXd& 
     return false;
   }
   const double dt = stamp - stamp_;
-  if(dt <= 0 || dt > max_dt || p.size() != initial_.size())
+  if(dt <= 0 || p.size() != initial_.size())
   {
     reset("invalid observer dt/dimension; rebase required");
+    return false;
+  }
+  if(dt > max_dt)
+  {
+    // The caller resets on input/session changes and keeps gain fixed. Seed only an output gap.
+    initial_ = p - residual_ / gain;
+    integral_.setZero();
+    stamp_ = stamp;
+    ready_ = false;
+    reason_ = "output gap rebased; need an advancing synchronized sample";
     return false;
   }
   residual_ = (gain / (1 + gain * dt)) * (p - initial_ - integral_ - dt * b);

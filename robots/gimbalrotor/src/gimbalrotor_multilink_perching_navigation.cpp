@@ -718,9 +718,13 @@ void GimbalrotorMultilinkPerchingNavigator::motionCallback(const gimbalrotor::Ro
           }
           if(why.empty())
           {
+            // Extend a current positive feed without restarting its relief episode.
+            if(m.value <= 0 || m.source != motion_.source || pitchFeedStep().value_or(0) <= 0)
+            {
+              relief_origin_.reset();
+              relief_recovering_ = false;
+            }
             feed_request_ = msg;
-            relief_origin_.reset();
-            relief_recovering_ = false;
             destination_ = goal;
             body_rate_limit_ = std::min(rate, rate_limit_);
             body_target_valid_ = velocity_active_ = stopping_ = rezero_ready_ = false;
