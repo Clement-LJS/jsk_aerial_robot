@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Identified motion requests; the navigator owns admission and completion."""
+"""Motion delivery and reference completion, independent of measured settling."""
 import re
 import threading
 import time
@@ -110,8 +110,7 @@ class MotionClient:
                     return False
                 raise RuntimeError('Motion replaced by another request.')
             self.request_seen = True
-            ready = 'jog_ready' if self.request.mode == RollYawMotion.JOG else 'admittance_hold_eligible'
-            return values.get(ready) == '1'
+            return values.get('reference_complete') == '1'
 
     def stop(self, wait=False, timeout=2.):
         with self.lock:
@@ -143,6 +142,6 @@ class MotionClient:
                 values = self.status[1]
                 if (values.get('motion_source') == self.source
                         and int(values.get('motion_sequence', '0')) == self.sequence
-                        and values.get('admittance_hold_eligible') == '1'):
+                        and values.get('reference_complete') == '1'):
                     return True
         return self.stop(wait=True, timeout=timeout)

@@ -238,9 +238,11 @@ void GimbalrotorPerchingAdmittanceController::preparePerchingAdmittanceInput()
     // Reacquired valid load must not look unloaded to the cutting speed limit.
     residual_pitch_torque_filtered_ = cutting_max_torque_ > 0 ? residual_pitch_torque_raw_ : 0;
   }
-  if(contact_active_) prepared_perching_admittance_wrench_world_[4] = residual_pitch_torque_filtered_;
+  // Valid cutting load drives compliance directly, including contact-detector reacquisition.
+  if(contact_active_ || (cutting_max_torque_ > 0 && perching_navigator_->pitchFeedStep()))
+    prepared_perching_admittance_wrench_world_[4] = residual_pitch_torque_filtered_;
   if(cutting_max_torque_ > 0 && perching_navigator_->pitchFeedStep())
-    reason_ += contact_active_ ? "; cutting load control; contact" : "; cutting load control; below contact gate";
+    reason_ += contact_active_ ? "; cutting load control; contact" : "; cutting load control; valid load, contact detector off";
   else reason_ += contact_active_ ? "; contact" : "; armed; zero-input recovery/hold";
 }
 

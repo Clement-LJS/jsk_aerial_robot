@@ -71,7 +71,6 @@ namespace aerial_robot_control
 
     flight_cmd_pub_ = nh_.advertise<spinal::FourAxisCommand>("four_axes/command", 1);
     gimbal_control_pub_ = nh_.advertise<sensor_msgs::JointState>("gimbals_ctrl", 1);
-    gimbal_state_pub_ = nh_.advertise<sensor_msgs::JointState>("joint_states", 1);
     target_vectoring_force_pub_ = nh_.advertise<std_msgs::Float32MultiArray>("debug/target_vectoring_force", 1);
     rpy_gain_pub_ = nh_.advertise<spinal::RollPitchYawTerms>("rpy/gain", 1);
     torque_allocation_matrix_inv_pub_ = nh_.advertise<spinal::TorqueAllocationMatrixInv>("torque_allocation_matrix_inv", 1);
@@ -106,7 +105,6 @@ namespace aerial_robot_control
     auto perching = boost::dynamic_pointer_cast<aerial_robot_navigation::GimbalrotorPerchingNavigator>(navigator_);
     std::unique_lock<std::recursive_mutex> reference_lock;
     if(perching) reference_lock = std::unique_lock<std::recursive_mutex>(perching->perchingStateMutex());
-    sendGimbalCommand();
     if(gimbal_calc_in_fc_){
       std_msgs::UInt8 msg;
       msg.data = gimbal_dof_;
@@ -470,6 +468,8 @@ namespace aerial_robot_control
         target_vectoring_force_pub_.publish(target_vectoring_force_msg);
         
       }
+    // Dispatch articulation from the same accepted reference after body command calculation.
+    if(contact_navigator_) contact_navigator_->sendJointCommand();
   }
 
   void GimbalrotorController::sendFourAxisCommand()
@@ -489,31 +489,6 @@ namespace aerial_robot_control
       }
 
     flight_cmd_pub_.publish(flight_command_data);
-  }
-
-  void GimbalrotorController::sendGimbalCommand()
-  {
-    sensor_msgs::JointState gimbal_state_msg;
-    gimbal_state_msg.header.stamp = ros::Time::now();
-    for(int i = 0; i < motor_num_; i++){
-      if(gimbal_dof_ == 1)
-        {
-          gimbal_state_msg.position.push_back(target_gimbal_angles_.at(i));
-          std::string gimbal_name = "gimbal" + std::to_string(i+1);
-          gimbal_state_msg.name.push_back(gimbal_name);
-        }
-      else if(gimbal_dof_ == 2)
-      {
-        gimbal_state_msg.position.push_back(target_gimbal_angles_.at(2*i));
-        gimbal_state_msg.position.push_back(target_gimbal_angles_.at(2*i+1));
-        std::string gimbal_roll_name = "gimbal" + std::to_string(i+1) + "_roll";
-        std::string gimbal_pitch_name = "gimbal" + std::to_string(i+1) + "_pitch";
-        gimbal_state_msg.name.push_back(gimbal_roll_name);
-        gimbal_state_msg.name.push_back(gimbal_pitch_name);
-      }
-    }
-    // gimbal_state_pub_.publish(gimbal_state_msg);
-
   }
 
   void GimbalrotorController::sendTorqueAllocationMatrixInv()

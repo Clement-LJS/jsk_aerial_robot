@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Nominal body-local pitch jogs, with reference completion and optional dwell.
+"""Body-local pitch increments, with reference completion and optional dwell.
 
 Optional use_admittance performs unloaded tare/enable before the first jog.
-Interruption cancels this task's motion; completed steps remain held.
+timeout_sec bounds startup and time without new reference progress, not total step duration.
+Interruption cancels this task's motion; completed references remain held.
 """
 
 import math
@@ -39,7 +40,8 @@ def timeout_details(motion):
     if status is None:
         return '; navigator diagnostics unavailable'
     received, values = status
-    fields = ('hold_reason', 'stopping', 'task_torque_valid', 'jog_ready', 'effective_offset_rad')
+    fields = ('hold_reason', 'stopping', 'task_torque_valid', 'reference_complete',
+              'motion_remaining_rad', 'effective_offset_rad')
     return '; diagnostic_age=%.3fs; %s' % (time.monotonic() - received,
                                          ', '.join(key + '=' + values.get(key, 'unavailable') for key in fields))
 
@@ -140,7 +142,7 @@ def main():
     feedback_timeout = finite_number(rospy.get_param('~feedback_timeout_sec', 1.), '~feedback_timeout_sec')
     timeout = finite_number(rospy.get_param('~timeout_sec', 30.), '~timeout_sec')
     if min(feedback_timeout, timeout) <= 0:
-        raise ValueError('Startup timeouts must be positive')
+        raise ValueError('Feedback and startup/no-progress timeouts must be positive')
     use_admittance = rospy.get_param('~use_admittance', False)
     if not isinstance(use_admittance, bool):
         raise ValueError('~use_admittance must be a boolean')
@@ -154,15 +156,16 @@ def main():
     normal_exit = False
     startup = AdmittanceStartup()
     startup_complete = not use_admittance
-    rospy.loginfo('Requesting %d nominal body-local pitch jogs of %+.6g deg, with %.3g s dwell after reference completion.',
+    rospy.loginfo('Requesting %d body-local pitch increments of %+.6g deg, with %.3g s dwell after reference completion.',
                   count, math.degrees(step), hold)
+    rospy.loginfo('No-progress timeout: %.3g s; measured settling is not required between steps.', timeout)
     try:
         session = None
         while not rospy.is_shutdown() and not interrupted.is_set():
             now = time.monotonic()
             if now - started > timeout:
                 if startup_complete:
-                    raise ValueError('Timed out waiting for navigator jog readiness (feedback, tracking or braking)'
+                    raise ValueError('Timed out waiting for locked navigator feedback'
                                      + timeout_details(motion))
                 raise ValueError('Timed out waiting for contact or unloaded admittance startup' + timeout_details(motion))
             with motion.lock:
@@ -176,10 +179,10 @@ def main():
                     session = current_session
                     if use_admittance:
                         if startup_complete and values.get('admittance_enabled') != '1':
-                            raise ValueError('Admittance disabled while waiting for navigator jog readiness')
-                        # Keep validating the pinned baseline while waiting for motion readiness.
+                            raise ValueError('Admittance disabled during startup')
+                        # Tare remains a held, unloaded operation; cutting itself needs no settling gate.
                         startup_complete = startup.ready(now, values, tare, enable)
-                    if startup_complete and values.get('jog_ready') == '1' and motion.publisher.get_num_connections():
+                    if startup_complete and values.get('feedback_valid') == '1' and motion.publisher.get_num_connections():
                         motion.rearm(session)
                         break
             interrupted.wait(.02)
@@ -187,20 +190,25 @@ def main():
         for number in range(1, count + 1):
             if rospy.is_shutdown() or interrupted.is_set():
                 return
-            deadline = time.monotonic() + timeout
-            while motion.request is not None and not motion.completed(feedback_timeout):
-                if rospy.is_shutdown() or interrupted.is_set():
-                    return
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('Timed out waiting for reference completion' + timeout_details(motion))
-                interrupted.wait(.02)
             motion.send(session, RollYawMotion.JOG, step)
             deadline = time.monotonic() + timeout
+            best_remaining = math.inf
             while not rospy.is_shutdown() and not interrupted.is_set():
-                if motion.completed(feedback_timeout):
+                with motion.lock:
+                    complete = motion.completed(feedback_timeout)
+                    remaining = float(motion.status[1].get('motion_remaining_rad', 'nan')) if motion.request_seen else None
+                if complete:
                     break
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('Timed out waiting for jog acceptance/completion' + timeout_details(motion))
+                now = time.monotonic()
+                if remaining is not None:
+                    if not math.isfinite(remaining) or remaining < 0:
+                        raise RuntimeError('Navigator reference progress unavailable' + timeout_details(motion))
+                    # Recovery through already-covered travel is not new progress toward the endpoint.
+                    if remaining < best_remaining - 1e-5:
+                        best_remaining = remaining
+                        deadline = now + timeout
+                if now >= deadline:
+                    raise RuntimeError('No new reference progress before timeout' + timeout_details(motion))
                 interrupted.wait(.02)
             if rospy.is_shutdown() or interrupted.is_set():
                 return

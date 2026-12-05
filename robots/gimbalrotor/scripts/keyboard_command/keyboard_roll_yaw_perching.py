@@ -40,9 +40,9 @@ Roll/yaw are URDF joint coordinates: positive joints can rotate the body negativ
 The body reference/measurement is published separately; no passive actuator exists.
 Body alignment uses separate body_yaw_target/body_roll_target Float64 topics.
 Cut commands use prepare/start/stop with current session; wait for measured READY before start.
-Manual keys step from the measured pose. Repeated keys while moving are discarded.
-Wait for the reference to finish and measured tracking to settle before the next step.
-o/u request a measured body-local +Y pitch jog. Space cancels it.
+Joint keys step from the measured pose; no measured settling is required between commands.
+o/u extend a pending body-local pitch destination in the same direction; reversal replaces it.
+Wait only for command delivery acknowledgement before another key. Space cancels motion.
 Reference completion and measured endpoint error are reported separately.
 ~body_pitch_step_deg is separate from passive ~pitch_step_deg.
 ~body_pitch_rate_deg_s defaults to 0.5; navigator joint/body limits apply.
@@ -89,8 +89,8 @@ class Keyboard:
         self.steps = {}
         for axis in ('yaw', 'roll', 'pitch', 'body_pitch'):
             step = float(rospy.get_param('~' + axis + '_step_deg', .2))
-            if not math.isfinite(step) or not 0 < step <= 1:
-                raise ValueError('~{}_step_deg must be positive and <= 1 degree.'.format(axis))
+            if not math.isfinite(step) or not 0 < step < 180:
+                raise ValueError('~{}_step_deg must be positive and below 180 degrees.'.format(axis))
             self.steps[axis] = math.radians(step)
         self.pubs = {
             'stop': rospy.Publisher(self.prefix + '/cancel', UInt64, queue_size=1),
@@ -246,8 +246,8 @@ class Keyboard:
             status = self.motion.status
             if not status or time.monotonic() - status[0] >= 1:
                 return 'Waiting for navigator feedback.'
-            if status[1].get('admittance_hold_eligible') != '1':
-                return 'Motion has not settled; key discarded.'
+            if status[1].get('feedback_valid') != '1':
+                return 'Waiting for usable mechanism feedback.'
             request = self.motion.request
             if request is not None and request.epoch == self.motion.current_epoch:
                 if not self.motion.matches_ack(self.motion.ack, request):
@@ -364,7 +364,7 @@ class Keyboard:
                     raise RuntimeError('Contact session changed.')
                 value = min(self.steps['body_pitch'], self.body_pitch_limit) * (1 if key == 'o' else -1)
                 self.motion.send(s['session'], RollYawMotion.JOG, value, self.body_pitch_rate)
-            print('\nMeasured body-local pitch step: {:+.2f} deg.'.format(math.degrees(value)), flush=True)
+            print('\nBody-local pitch destination increment: {:+.2f} deg.'.format(math.degrees(value)), flush=True)
         elif key in ('z', 'b'):
             s = self.snapshot()
             if not self.fresh(s) or not self.has_angles(s) or s['flight'] != 5:

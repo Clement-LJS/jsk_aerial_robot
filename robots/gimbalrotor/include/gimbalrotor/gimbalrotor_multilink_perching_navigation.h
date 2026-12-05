@@ -46,6 +46,7 @@ public:
   const Vector& appliedRates() const { return applied_rate_; }
   const Vector& appliedAccelerations() const { return applied_acceleration_; }
   bool jointCommand(sensor_msgs::JointState& command) const;
+  void sendJointCommand();
   // Accepted body pose, body-origin linear velocity and angular velocity in world axes.
   bool bodyReference(Pose& body, Eigen::Vector3d& velocity, Eigen::Vector3d& omega) const;
   const std::vector<bool>& movingCoordinates() const { return moving_; }
@@ -76,7 +77,6 @@ private:
   void bodyCallback(const nav_msgs::OdometryConstPtr&);
   bool readSynchronizedSample(Sample&) const;
   void motionCallback(const gimbalrotor::RollYawMotionConstPtr&);
-  bool jogReady() const;
   bool coordinateCommand(int, double);
   bool bodyPitchCommand(double angle, double rate, std::uint64_t frame);
   void stopMotion();
@@ -116,15 +116,13 @@ private:
   Reference applied_state_;
   double body_destination_ = 0, body_progress_ = 0, proposed_progress_ = 0, body_rate_ = 0, proposed_body_rate_ = 0;
   double body_rate_limit_ = INFINITY, body_tracking_tolerance_ = .04;
-  double acceleration_limit_ = .02, sync_tolerance_ = .05;
+  double acceleration_limit_ = .02;
   double max_tilt_ = .9, min_body_pitch_ = -M_PI / 2, max_body_pitch_ = M_PI / 2;
   double cog_speed_limit_ = .1, cog_acceleration_limit_ = .2;
   double rezero_started_ = 0, rezero_stable_since_ = 0, rezero_origin_ = 0, secondary_stable_since_ = 0;
   double rezero_target_ = 0, rezero_sign_ = -1, rezero_rate_ = .1745329, rezero_range_ = .5235988;
   double rezero_tolerance_ = .0349066, rezero_timeout_ = 5, hold_tolerance_ = .02;
   double rezero_kp_ = 1, rezero_stable_duration_ = .3;
-  double jog_limit_ = .01745329252;
-  double jog_tolerance_ = .00174533;
   double forward_rate_limit_ = INFINITY, recovery_rate_limit_ = INFINITY;
   std::optional<Vector> relief_origin_;
   bool relief_recovering_ = false;

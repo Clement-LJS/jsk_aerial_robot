@@ -85,15 +85,12 @@ void GimbalrotorMultilinkPerchingNavigator::readProfile()
   pn.param<std::string>("positioning_joint", positioning_joint_, "");
   positioning_ = !positioning_joint_.empty();
   pn.param("body_tracking_tolerance", body_tracking_tolerance_, body_tracking_tolerance_);
-  pn.param("feedback_sync_tolerance", sync_tolerance_, sync_tolerance_);
   pn.param("body_max_tilt", max_tilt_, max_tilt_);
   pn.param("body_pitch_lower_limit", min_body_pitch_, min_body_pitch_);
   pn.param("body_pitch_upper_limit", max_body_pitch_, max_body_pitch_);
   pn.param("cog_speed_limit", cog_speed_limit_, cog_speed_limit_);
   pn.param("cog_acceleration_limit", cog_acceleration_limit_, cog_acceleration_limit_);
   pn.param("pitch_acceleration", acceleration_limit_, acceleration_limit_);
-  pn.param("body_pitch_jog_max_delta", jog_limit_, jog_limit_);
-  nh_.param("controller/admittance/perching/recovery_angle_epsilon", jog_tolerance_, jog_tolerance_);
   pn.param("pitch_rezero_target_pitch", rezero_target_, rezero_target_);
   pn.param("pitch_rezero_command_sign", rezero_sign_, rezero_sign_);
   pn.param("pitch_rezero_rate_limit", rezero_rate_, rezero_rate_);
@@ -145,8 +142,8 @@ void GimbalrotorMultilinkPerchingNavigator::readProfile()
         throw std::invalid_argument(key + ": duplicate numeric mode");
     }
   }
-  const double positive[] = {sync_tolerance_, max_tilt_, cog_speed_limit_, cog_acceleration_limit_,
-      acceleration_limit_, jog_tolerance_, rezero_rate_, rezero_timeout_, rezero_kp_, rezero_stable_duration_};
+  const double positive[] = {max_tilt_, cog_speed_limit_, cog_acceleration_limit_,
+      acceleration_limit_, rezero_rate_, rezero_timeout_, rezero_kp_, rezero_stable_duration_};
   for(double value : positive)
     if(!std::isfinite(value) || value <= 0) throw std::invalid_argument("invalid navigation/perching limits or timing");
 }
@@ -556,12 +553,6 @@ std::optional<double> GimbalrotorMultilinkPerchingNavigator::pitchFeedStep() con
   return feed_request_->value;
 }
 
-bool GimbalrotorMultilinkPerchingNavigator::jogReady() const
-{
-  // Nominal completion permits residual compliance under sustained cutting load.
-  return (!relief_origin_ || relief_recovering_) && nominalHeld() && trackingHeld();
-}
-
 void GimbalrotorMultilinkPerchingNavigator::stopMotion()
 {
   motion_.revoke();
@@ -703,19 +694,22 @@ void GimbalrotorMultilinkPerchingNavigator::motionCallback(const gimbalrotor::Ro
       }
       else if(m.mode == Command::JOG)
       {
-        if(!(m.value < 0 ? nominalHeld() && trackingHeld() : jogReady()) || std::abs(m.value) > jog_limit_)
-          why = "jog requires a settled reference within configured bound";
+        if(rezero_active_ || std::abs(m.value) > M_PI)
+          why = "jog conflicts with rezero or exceeds the local rotation range";
         else
         {
           const double rate = m.rate_limit == 0 ? rate_limit_ : m.rate_limit;
+          const bool continuing = m.source == motion_.source && m.value * pitchFeedStep().value_or(0) > 0 &&
+              !body_target_valid_ && !velocity_active_ && !stopping_;
+          const Vector& start = continuing ? destination_ : nominal_;
+          Reference origin;
           Vector goal;
-          if(!std::isfinite(rate) || rate <= 0) why = "infeasible jog target";
+          if(!std::isfinite(rate) || rate <= 0 || !model_->evaluate(start, origin)) why = "infeasible jog target";
           else
           {
-            // Recover the nominal orientation from the accepted reference, then extend it once.
-            const Eigen::Matrix3d target = applied_state_.body.linear() *
-                perching_geometry::expSO3(Eigen::Vector3d::UnitY() * (m.value - applied_pitch_offset_));
-            if(!model_->orient(nominal_, target, moving_, goal) ||
+            // Same-direction jogs extend the pending endpoint; reversal replaces it from the current nominal pose.
+            const Eigen::Matrix3d target = origin.body.linear() * perching_geometry::expSO3(Eigen::Vector3d::UnitY() * m.value);
+            if(!model_->orient(start, target, moving_, goal) ||
                 !model_->allowed(goal, max_tilt_, min_body_pitch_, max_body_pitch_)) why = "infeasible jog target";
           }
           if(why.empty())
@@ -742,8 +736,7 @@ void GimbalrotorMultilinkPerchingNavigator::motionCallback(const gimbalrotor::Ro
         else
         {
           const int index = coordinate_map_.at(name->second);
-          if(!nominalHeld() || !trackingHeld()) why = "motion has not settled; request discarded";
-          else if(m.value < model_->lower[index] || m.value > model_->upper[index])
+          if(m.value < model_->lower[index] || m.value > model_->upper[index])
           {
             why = "coordinate outside limits";
           }
@@ -938,16 +931,14 @@ void GimbalrotorMultilinkPerchingNavigator::advanceNominal(double dt)
     if(velocity_active_ && now >= velocity_expires_) { velocity_active_ = false; stopping_ = true; }
     const double error = body_destination_ - body_progress_;
     const double acceleration = .5 * acceleration_limit_, change = acceleration * dt;
-    const bool tracking = trackingHeld();
     // Reserve stopping distance and finish the last sub-step instead of approaching forever.
     const double stopping_rate = std::sqrt(change * change + 2 * acceleration * std::abs(error)) - change;
-    double goal_rate = velocity_active_ ? velocity_command_ :
+    const double goal_rate = velocity_active_ ? velocity_command_ :
         (body_target_valid_ && !stopping_ ? std::copysign(std::min(body_rate_limit_, stopping_rate), error) : 0);
-    if(!tracking) { goal_rate = 0; status_ = "braking for tracking"; }
     proposed_body_rate_ = std::clamp(goal_rate, body_rate_ - change, body_rate_ + change);
     if(std::abs(proposed_body_rate_) < 1e-8) proposed_body_rate_ = 0;
     double step = .5 * (body_rate_ + proposed_body_rate_) * dt;
-    if(body_target_valid_ && !stopping_ && !velocity_active_ && tracking &&
+    if(body_target_valid_ && !stopping_ && !velocity_active_ &&
         std::abs(error) <= .5 * change * dt && std::abs(body_rate_) <= change)
     { step = error; proposed_body_rate_ = 0; }
     if(!model_->pitch(nominal_, step, moving_, proposed_)) { status_ = "body pitch direction unavailable"; return; }
@@ -962,7 +953,6 @@ void GimbalrotorMultilinkPerchingNavigator::advanceNominal(double dt)
 
 void GimbalrotorMultilinkPerchingNavigator::followCoordinates(const Vector& goal, double dt)
 {
-  const bool tracking = positioning_ || rezero_active_ || trackingHeld();
   if(std::isfinite(body_rate_limit_))
   {
     Vector direction = goal - nominal_;
@@ -991,12 +981,12 @@ void GimbalrotorMultilinkPerchingNavigator::followCoordinates(const Vector& goal
     acceleration *= .5;
     const double current_rate = direction.dot(nominal_rate_), change = acceleration * dt;
     const double stopping_rate = std::sqrt(change * change + 2 * acceleration * distance) - change;
-    const double desired = stopping_ || !tracking ? 0 : std::min(speed, stopping_rate);
+    const double desired = stopping_ ? 0 : std::min(speed, stopping_rate);
     double next_rate = std::clamp(desired, current_rate - change, current_rate + change);
     if(std::abs(next_rate) < 1e-8) next_rate = 0;
     proposed_ = nominal_ + direction * (.5 * (current_rate + next_rate) * dt);
     proposed_rate_ = direction * next_rate;
-    if(!stopping_ && tracking && distance <= std::min(.5 * change, speed) * dt && std::abs(current_rate) <= change)
+    if(!stopping_ && distance <= std::min(.5 * change, speed) * dt && std::abs(current_rate) <= change)
     { proposed_ = goal; proposed_rate_.setZero(); }
     return;
   }
@@ -1007,13 +997,13 @@ void GimbalrotorMultilinkPerchingNavigator::followCoordinates(const Vector& goal
     const double speed = model_->velocity[i];
     const double error = goal[i] - nominal_[i], change = acceleration * dt;
     const double stopping_rate = std::sqrt(change * change + 2 * acceleration * std::abs(error)) - change;
-    const double desired = stopping_ || !tracking ? 0 : std::copysign(std::min(speed, stopping_rate), error);
+    const double desired = stopping_ ? 0 : std::copysign(std::min(speed, stopping_rate), error);
     const double current_rate = direct ? applied_rate_[i] : nominal_rate_[i];
     proposed_rate_[i] = std::clamp(desired, current_rate - change, current_rate + change);
     if(std::abs(proposed_rate_[i]) < 1e-8) proposed_rate_[i] = 0;
     // Without compliance, bound the actual discrete output velocity directly, including variable dt.
     proposed_[i] = nominal_[i] + (direct ? proposed_rate_[i] : .5 * (current_rate + proposed_rate_[i])) * dt;
-    if(!stopping_ && tracking && std::abs(error) <= .5 * change * dt && std::abs(current_rate) <= change &&
+    if(!stopping_ && std::abs(error) <= .5 * change * dt && std::abs(current_rate) <= change &&
         (!direct || (std::abs(error / dt) <= speed && std::abs(error / dt - current_rate) <= change)))
     { proposed_[i] = goal[i]; proposed_rate_[i] = direct ? error / dt : 0; }
   }
@@ -1039,8 +1029,6 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
   if(navi_state_ != HOVER_STATE || force_landing_flag_ || !std::isfinite(pitch_offset) || !std::isfinite(rate) || !std::isfinite(acceleration)) return false;
   if(perching_mode_ == perching_geometry::Mode::DISABLED || !perching_locked_)
   {
-    sensor_msgs::JointState command;
-    if(cycle_dt_ > 0 && jointCommand(command)) joints_pub_.publish(command);
     publishDiagnostics();
     return false;
   }
@@ -1080,8 +1068,9 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
       relief_recovering_ = false;
     }
     else if(!relief_recovering_ && forward_rate_limit > 0 &&
-        (forward_rate_limit >= rate_limit_ ||
+        (rate > 0 || forward_rate_limit >= rate_limit_ ||
          ((nominal_ - *relief_origin_).norm() < 1e-5 && nominal_rate_.norm() < 1e-6)))
+      // Valid unloading can end retreat before reaching its old measured origin.
       relief_recovering_ = true;
   }
   const bool retreat = cutting_feed && load_valid && !relief_recovering_ &&
@@ -1279,15 +1268,10 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
   }
   proposal_valid_ = false;
   if(applied_stamp_ > 0) publishApplied();
-  if(accepted)
+  if(fresh && nominalHeld())
   {
-    sensor_msgs::JointState command;
-    if(jointCommand(command)) joints_pub_.publish(command);
-  }
-  if(fresh && nominalHeld() && trackingHeld())
-  {
-    if(phase_ == "EXECUTING" && jogReady()) phase_ = "COMPLETED_HOLD";
-    if(phase_ == "PRE_ALIGN") phase_ = "READY";
+    if(phase_ == "EXECUTING") phase_ = "COMPLETED_HOLD";
+    if(phase_ == "PRE_ALIGN" && trackingHeld()) phase_ = "READY";
   }
   if(!admittance_diagnostics_.empty())
   {
@@ -1329,7 +1313,7 @@ bool GimbalrotorMultilinkPerchingNavigator::bodyReference(Pose& body, Eigen::Vec
 
 bool GimbalrotorMultilinkPerchingNavigator::jointCommand(sensor_msgs::JointState& command) const
 {
-  if(navi_state_ != HOVER_STATE) return false;
+  if(navi_state_ != HOVER_STATE || force_landing_flag_) return false;
   command.header.stamp = ros::Time::now();
   if(!perching_locked_)
   {
@@ -1339,15 +1323,25 @@ bool GimbalrotorMultilinkPerchingNavigator::jointCommand(sensor_msgs::JointState
     return true;
   }
   if(applied_stamp_ == 0) return false;
+  command.header.stamp.fromSec(applied_stamp_);
   command.name = active_joints_;
   for(int i = 1; i < applied_.size(); ++i) command.position.push_back(applied_[i]);
   return true;
 }
 
+void GimbalrotorMultilinkPerchingNavigator::sendJointCommand()
+{
+  std::lock_guard<std::recursive_mutex> lock(perching_state_mutex_);
+  sensor_msgs::JointState command;
+  // Called only from controller sendCmd(), after this cycle's PID and allocation.
+  if(cycle_dt_ > 0 && jointCommand(command)) joints_pub_.publish(command);
+}
+
 void GimbalrotorMultilinkPerchingNavigator::publishDiagnostics()
 {
   const bool feedback = motionFeedbackValid();
-  const bool held = applied_stamp_ > 0 && nominalHeld() && feedback && trackingHeld();
+  const bool complete = applied_stamp_ > 0 && feedback && nominalHeld();
+  const bool held = complete && trackingHeld();
   std_msgs::UInt64 id; id.data = session_; session_pub_.publish(id); id.data = motion_.epoch; epoch_pub_.publish(id);
   diagnostic_msgs::DiagnosticArray array; array.header.stamp = ros::Time::now();
   diagnostic_msgs::DiagnosticStatus diagnostic; diagnostic.name = nh_.getNamespace() + "/" + status_name_;
@@ -1365,10 +1359,13 @@ void GimbalrotorMultilinkPerchingNavigator::publishDiagnostics()
   value("motion_sequence", motion_.sequence); value("stopping", stopping_); value("feedback_valid", feedback);
   value("body_pitch_target_valid", body_target_valid_); value("body_pitch_target_frame", body_frame_id_);
   value("body_pitch_target_rad", body_destination_); value("body_pitch_target_progress_rad", body_progress_);
-  value("body_pitch_target_reference_complete", body_target_valid_ && held);
+  value("body_pitch_target_reference_complete", body_target_valid_ && complete);
   value("body_pitch_velocity_active", velocity_active_); value("body_pitch_velocity_limit", rate_limit_);
   value("admittance_hold_eligible", held);
-  value("jog_ready", held && jogReady()); value("effective_offset_rad", applied_pitch_offset_);
+  value("reference_complete", complete);
+  value("motion_remaining_rad", !perching_locked_ ? 0.0 : body_target_valid_ ?
+      std::abs(body_destination_ - body_progress_) : (destination_ - nominal_).norm());
+  value("effective_offset_rad", applied_pitch_offset_);
   value("hold_reason", status_); value("pivot_error", pivot_error_); value("hinge_residual", hinge_error_);
   for(const auto& item : values) { diagnostic_msgs::KeyValue v; v.key = item.first; v.value = item.second; diagnostic.values.push_back(v); }
   array.status.push_back(diagnostic); status_pub_.publish(array);
@@ -1414,10 +1411,13 @@ void GimbalrotorMultilinkPerchingNavigator::publishDiagnostics()
     else if(secondary_stable_since_ == 0) secondary_stable_since_ = now;
     boolean("secondary_settled", secondary_held && now - secondary_stable_since_ >= .3);
     nav_msgs::Odometry pose; pose.header = array.header; pose.header.frame_id = world_; pose.child_frame_id = body_frame_;
+    pose.header.stamp.fromSec(applied_stamp_);
     pose.pose.pose = poseMessage(applied_state_.body); reference_pub_.publish(pose);
     pose.header.stamp.fromSec(measured_.stamp); pose.pose.pose = poseMessage(measured_.body); measured_pub_.publish(pose);
-    pose.header = array.header; pose.header.frame_id = world_; pose.pose.pose = poseMessage(applied_state_.cog); cog_pub_.publish(pose);
+    pose.header = array.header; pose.header.stamp.fromSec(applied_stamp_); pose.header.frame_id = world_;
+    pose.pose.pose = poseMessage(applied_state_.cog); cog_pub_.publish(pose);
     geometry_msgs::PoseStamped target; target.header = array.header; target.header.frame_id = world_;
+    target.header.stamp.fromSec(applied_stamp_);
     target.pose = poseMessage(applied_state_.body); body_pose_pub_.publish(target);
     auto angles = [&](ros::Publisher& publisher, const Vector& q)
     {

@@ -33,7 +33,6 @@ namespace aerial_robot_control
   private:
     ros::Publisher flight_cmd_pub_;
     ros::Publisher gimbal_control_pub_;
-    ros::Publisher gimbal_state_pub_;
     ros::Publisher target_vectoring_force_pub_;
     ros::Publisher command_wrench_pub_;
     double command_wrench_stamp_ = 0;
@@ -83,7 +82,6 @@ namespace aerial_robot_control
     bool update() override;
     void sendCmd() override;
     void sendFourAxisCommand();
-    void sendGimbalCommand();
     void sendTorqueAllocationMatrixInv();
     void setAttitudeGains();
     void updateContactGains(bool active);
