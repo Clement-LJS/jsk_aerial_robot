@@ -102,6 +102,9 @@ namespace aerial_robot_control
     double target_ang_acc_x = pid_controllers_.at(ROLL).result();
     double target_ang_acc_y = pid_controllers_.at(PITCH).result();
     double target_ang_acc_z = pid_controllers_.at(YAW).result();
+    // Include Spinal's CoG yaw-rate feedback when the ROS PID delegates it.
+    if(gimbal_calc_in_fc_ && !need_yaw_d_control_)
+      target_ang_acc_z -= pid_controllers_.at(YAW).getDGain() * omega_.z();
     Eigen::Matrix3d inertia = gimbalrotor_robot_model_->getInertia<Eigen::Matrix3d>();
     Eigen::Vector3d omega;
     tf::vectorTFToEigen(omega_, omega);
@@ -252,7 +255,6 @@ namespace aerial_robot_control
       }
 
     /*  calculate target base thrust (considering only translational components)*/
-    double max_yaw_scale = 0; // for reconstruct yaw control term in spinal
     for(int i = 0; i < motor_num_; i++){
       Eigen::VectorXd f_i = target_vectoring_f_trans_.segment(last_col, rotor_coef_);
       if(gimbal_dof_ == 1)
@@ -264,11 +266,18 @@ namespace aerial_robot_control
           target_base_thrust_.at(rotor_coef_ * i+1) = f_i[1];
           target_base_thrust_.at(rotor_coef_ * i+2) = f_i[2];
         }
-      if(integrated_map_inv(i, (underactuate_ ? YAW - 2 : YAW)) > max_yaw_scale) max_yaw_scale = integrated_map_inv(i, (underactuate_ ? YAW - 2 : YAW));  // underactuated: yaw col is shifted
-
       last_col += rotor_coef_;
     }
-    candidate_yaw_term_ = pid_controllers_.at(YAW).result() * max_yaw_scale;
+    double yaw_command = pid_controllers_.at(YAW).result();
+    double max_yaw_scale = std::max(0.0, integrated_map_inv_rot_.col(2).maxCoeff());
+    if(gimbal_calc_in_fc_)
+    {
+      // Spinal normalizes across all virtual rows of the quantized allocation map.
+      max_yaw_scale = static_cast<int16_t>(max_yaw_scale * 1000) * 0.001;
+      // Cancel only its measured-rate addition; retain the limited ROS result and feedforward.
+      if(need_yaw_d_control_) yaw_command += pid_controllers_.at(YAW).getDGain() * omega_.z();
+    }
+    candidate_yaw_term_ = yaw_command * max_yaw_scale;
 
     /* calculate target full thrusts and gimbal angles (considering full components)*/
     last_col = 0;

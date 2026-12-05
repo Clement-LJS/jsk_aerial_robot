@@ -149,8 +149,8 @@
         equilibrium_wrench_required_samples: 80
         contact_on_threshold: 0.45
         contact_off_threshold: 0.25
-        # Trial load band: Nov 24 unloaded residual about 0.5 N m, loaded torque up to 3.3 N m.
-        cutting_working_torque: 2.0
+        # Trial onset: Dec 5 unloaded/early-feed filtered residual stayed within about +/-0.24 N m.
+        cutting_working_torque: 0.45
         cutting_max_torque: 3.0
         cutting_recovery_rate: 0.00174532925 # 0.1 deg/s, shared with nominal forward travel.
         contact_on_duration: 0.1
