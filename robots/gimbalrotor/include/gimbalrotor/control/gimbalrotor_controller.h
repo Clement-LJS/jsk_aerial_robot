@@ -10,7 +10,10 @@
 #include <std_msgs/Float32MultiArray.h>
 #include <std_msgs/UInt32.h>
 #include <geometry_msgs/WrenchStamped.h>
+#include <spinal/RollPitchYawTerms.h>
 #include <gimbalrotor/model/gimbalrotor_robot_model.h>
+
+namespace aerial_robot_navigation { class GimbalrotorMultilinkPerchingNavigator; }
 
 namespace aerial_robot_control
 {
@@ -54,6 +57,14 @@ namespace aerial_robot_control
     bool gimbal_calc_in_fc_;
     bool underactuate_;
     double target_roll_ = 0.0, target_pitch_ = 0.0;
+    boost::shared_ptr<aerial_robot_navigation::GimbalrotorMultilinkPerchingNavigator> contact_navigator_;
+    bool contact_tracking_enabled_ = false, contact_tracking_active_ = false;
+    Eigen::Vector3d blade_point_ = Eigen::Vector3d::Zero(), blade_normal_ = Eigen::Vector3d::Zero();
+    double normal_p_gain_ = 0, normal_d_gain_ = 0, normal_acceleration_limit_ = 0;
+    double contact_roll_d_gain_ = 0, flight_roll_d_gain_ = 0;
+    spinal::RollPitchYawTerms attitude_gains_;
+    ros::Publisher contact_tracking_pub_;
+    double contact_status_stamp_ = 0;
 
   protected:
     struct CommandSample
@@ -75,6 +86,7 @@ namespace aerial_robot_control
     void sendGimbalCommand();
     void sendTorqueAllocationMatrixInv();
     void setAttitudeGains();
+    void updateContactGains(bool active);
 
   };
 };

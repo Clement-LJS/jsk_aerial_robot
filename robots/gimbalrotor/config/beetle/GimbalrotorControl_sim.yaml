@@ -99,6 +99,9 @@
         <<: *sim_active_pitch_roll
       sim_roll_yaw: &sim_roll_yaw
         <<: *articulated
+        controller:
+          contact_tracking:
+            enabled: false
         servo_controller:
           joints:
             <<: *two_joint_init

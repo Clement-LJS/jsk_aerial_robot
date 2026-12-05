@@ -46,6 +46,8 @@ public:
   const Vector& appliedRates() const { return applied_rate_; }
   const Vector& appliedAccelerations() const { return applied_acceleration_; }
   bool jointCommand(sensor_msgs::JointState& command) const;
+  // Accepted body pose, body-origin linear velocity and angular velocity in world axes.
+  bool bodyReference(Pose& body, Eigen::Vector3d& velocity, Eigen::Vector3d& omega) const;
   const std::vector<bool>& movingCoordinates() const { return moving_; }
   double pitchAccelerationLimit() const override { return acceleration_limit_; }
   bool nominalHeld() const override;
@@ -133,6 +135,7 @@ private:
   perching_geometry::MotionIdentity motion_;
   perching_servo::Core servo_;
   Eigen::Vector3d reference_velocity_ = Eigen::Vector3d::Zero(), reference_omega_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d reference_body_velocity_ = Eigen::Vector3d::Zero();
   Eigen::Vector3d reference_acceleration_ = Eigen::Vector3d::Zero(), reference_angular_acceleration_ = Eigen::Vector3d::Zero();
 };
 }

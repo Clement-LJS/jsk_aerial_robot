@@ -221,6 +221,15 @@
         controller:
           gimbal_calc_in_fc: true
           command_wrench_topic: perching/roll_yaw/command_wrench_estimate
+          contact_tracking:
+            enabled: true
+            blade_frame: saw
+            blade_point: [0.376, -0.05545, 0.048] # metres in the saw link
+            blade_normal: [0.0, 1.0, 0.0]
+            normal_p_gain: 4.0 # s^-2; initial contact trial
+            normal_d_gain: 4.0 # s^-1
+            normal_acceleration_limit: 1.0 # m/s^2; dynamic normal feedback only
+            roll_d_gain: 10.5
         navigation:
           <<: *common_navigation
           perching:

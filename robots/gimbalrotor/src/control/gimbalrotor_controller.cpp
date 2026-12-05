@@ -1,5 +1,11 @@
 #include <gimbalrotor/control/gimbalrotor_controller.h>
-#include <gimbalrotor/gimbalrotor_perching_navigation.h>
+#include <gimbalrotor/gimbalrotor_multilink_perching_navigation.h>
+#include <diagnostic_msgs/DiagnosticArray.h>
+#include <kdl/chain.hpp>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
 
 using namespace std;
 
@@ -21,6 +27,41 @@ namespace aerial_robot_control
     gimbalrotor_robot_model_ = boost::dynamic_pointer_cast<GimbalrotorRobotModel>(robot_model);
 
     GimbalrotorController::rosParamInit();
+    contact_navigator_ = boost::dynamic_pointer_cast<aerial_robot_navigation::GimbalrotorMultilinkPerchingNavigator>(navigator);
+    ros::NodeHandle contact_nh(nh_, "controller/contact_tracking");
+    contact_nh.param("enabled", contact_tracking_enabled_, false);
+    if(contact_tracking_enabled_)
+    {
+      std::string blade_frame;
+      std::vector<double> point, normal;
+      if(!contact_nh.getParam("blade_frame", blade_frame) || !contact_nh.getParam("blade_point", point) ||
+         !contact_nh.getParam("blade_normal", normal) || point.size() != 3 || normal.size() != 3 ||
+         !contact_nh.getParam("normal_p_gain", normal_p_gain_) || !contact_nh.getParam("normal_d_gain", normal_d_gain_) ||
+         !contact_nh.getParam("normal_acceleration_limit", normal_acceleration_limit_) ||
+         !contact_nh.getParam("roll_d_gain", contact_roll_d_gain_))
+        throw std::invalid_argument("incomplete controller/contact_tracking configuration");
+      blade_point_ = Eigen::Vector3d(point[0], point[1], point[2]);
+      blade_normal_ = Eigen::Vector3d(normal[0], normal[1], normal[2]);
+      if(!blade_point_.allFinite() || !blade_normal_.allFinite() || blade_normal_.norm() < 1e-9 ||
+         !std::isfinite(normal_p_gain_) || normal_p_gain_ <= 0 || !std::isfinite(normal_d_gain_) || normal_d_gain_ <= 0 ||
+         !std::isfinite(normal_acceleration_limit_) || normal_acceleration_limit_ <= 0 ||
+         !std::isfinite(contact_roll_d_gain_) || contact_roll_d_gain_ < 0 || contact_roll_d_gain_ * 1000 > INT16_MAX)
+        throw std::invalid_argument("invalid controller/contact_tracking geometry or gains");
+      blade_normal_.normalize();
+      // The fixed URDF chain is available at initialization; no live joint FK or mount offset is needed.
+      KDL::Chain chain;
+      if(!robot_model_->getTree().getChain(robot_model_->getBaselinkName(), blade_frame, chain) || chain.getNrOfJoints() != 0)
+        throw std::invalid_argument("contact_tracking blade_frame must have a fixed transform from the model baselink");
+      KDL::Frame body_to_blade = KDL::Frame::Identity();
+      for(unsigned int i = 0; i < chain.getNrOfSegments(); ++i) body_to_blade = body_to_blade * chain.getSegment(i).pose(0);
+      const KDL::Vector body_point = body_to_blade * KDL::Vector(blade_point_.x(), blade_point_.y(), blade_point_.z());
+      const KDL::Vector body_normal = body_to_blade.M * KDL::Vector(blade_normal_.x(), blade_normal_.y(), blade_normal_.z());
+      blade_point_ = Eigen::Vector3d(body_point.x(), body_point.y(), body_point.z());
+      blade_normal_ = Eigen::Vector3d(body_normal.x(), body_normal.y(), body_normal.z());
+      if(!blade_point_.allFinite() || !blade_normal_.allFinite())
+        throw std::invalid_argument("nonfinite contact_tracking blade transform");
+      contact_tracking_pub_ = nh_.advertise<diagnostic_msgs::DiagnosticArray>("controller/contact_tracking/status", 1);
+    }
 
     rotor_coef_ = gimbal_dof_ + 1; //number of virtual rotors in each rotor arm
 
@@ -42,10 +83,12 @@ namespace aerial_robot_control
 
   void GimbalrotorController::reset()
   {
+    updateContactGains(false);
     PoseLinearController::reset();
     command_wrench_stamp_ = 0;
     command_history_.clear();
-
+    contact_status_stamp_ = 0;
+    attitude_gains_.motors.clear(); // Startup/reset must resend even unchanged gains.
     setAttitudeGains();
   }
 
@@ -87,11 +130,103 @@ namespace aerial_robot_control
     // A clock rewind must not integrate the ordinary PID backwards.
     const double now = ros::Time::now().toSec();
     if(now < control_timestamp_) { control_timestamp_ = now; command_wrench_stamp_ = 0; command_history_.clear(); }
+    const auto session = contact_navigator_ ? contact_navigator_->perchingSession() :
+        perching_geometry::Session{perching_geometry::Mode::DISABLED, ros::Time()};
+    const bool contact = contact_tracking_enabled_ && contact_navigator_ && !underactuate_ && gimbal_calc_in_fc_ &&
+        robot_model_->initialized() && session.mode != perching_geometry::Mode::DISABLED && !session.lock_stamp.isZero() &&
+        navigator_->getNaviState() == aerial_robot_navigation::HOVER_STATE && !navigator_->getForceLandingFlag();
+    updateContactGains(contact);
+    setAttitudeGains();
     PoseLinearController::controlCore();
     tf::Matrix3x3 uav_rot = estimator_->getOrientation(Frame::COG, estimate_mode_);
     tf::Vector3 target_acc_w(pid_controllers_.at(X).result(),
                              pid_controllers_.at(Y).result(),
                              pid_controllers_.at(Z).result());
+    if(contact_tracking_enabled_)
+    {
+      bool limited = false;
+      double error = std::numeric_limits<double>::quiet_NaN(), error_rate = error, normal_angle = error;
+      double normal_raw = error, normal_selected = error;
+      std::string reason = "outside locked multilink hardware hover";
+      const bool applied = [&]()
+      {
+        if(!contact_tracking_active_) return false;
+        Eigen::Isometry3d desired;
+        Eigen::Vector3d desired_velocity, desired_omega;
+        reason = "unusable perching feedback";
+        if(!contact_navigator_->motionFeedbackValid()) return false;
+        reason = "no accepted body reference";
+        if(!contact_navigator_->bodyReference(desired, desired_velocity, desired_omega)) return false;
+        Eigen::Vector3d position, velocity, omega;
+        Eigen::Matrix3d rotation;
+        tf::vectorTFToEigen(estimator_->getPos(Frame::BASELINK, estimate_mode_), position);
+        tf::vectorTFToEigen(estimator_->getVel(Frame::BASELINK, estimate_mode_), velocity);
+        tf::matrixTFToEigen(estimator_->getOrientation(Frame::BASELINK, estimate_mode_), rotation);
+        tf::vectorTFToEigen(estimator_->getAngularVel(Frame::BASELINK, estimate_mode_), omega);
+        // BASELINK linear velocity is world-expressed; its gyro is body-expressed.
+        omega = (rotation * omega).eval();
+        reason = "nonfinite body/reference feedback";
+        if(!position.allFinite() || !velocity.allFinite() || !omega.allFinite() || !rotation.allFinite() ||
+           !desired.matrix().allFinite() || !desired_velocity.allFinite() || !desired_omega.allFinite()) return false;
+        const Eigen::Vector3d arm = rotation * blade_point_, desired_arm = desired.linear() * blade_point_;
+        const Eigen::Vector3d normal = rotation * blade_normal_, desired_normal = desired.linear() * blade_normal_;
+        const Eigen::Vector3d displacement = position + arm - desired.translation() - desired_arm;
+        const Eigen::Vector3d relative_velocity = velocity + omega.cross(arm) - desired_velocity - desired_omega.cross(desired_arm);
+        error = desired_normal.dot(displacement);
+        error_rate = desired_normal.dot(relative_velocity) + desired_omega.cross(desired_normal).dot(displacement);
+        normal_angle = std::atan2(normal.cross(desired_normal).norm(), std::clamp(normal.dot(desired_normal), -1.0, 1.0));
+        Eigen::Vector2d horizontal = desired_normal.head<2>();
+        const double authority = horizontal.norm();
+        reason = "unavailable horizontal plane-normal authority";
+        if(authority <= 1e-3) return false;
+        horizontal /= authority;
+        normal_raw = (-normal_p_gain_ * error - normal_d_gain_ * error_rate) / authority;
+        const Eigen::Vector2d original(target_acc_w.x(), target_acc_w.y());
+        const Eigen::Vector2d holding(pid_controllers_.at(X).getITerm() + target_acc_.x(),
+                                      pid_controllers_.at(Y).getITerm() + target_acc_.y());
+        reason = "horizontal controller is not in position mode";
+        if(navigator_->getXyControlMode() != aerial_robot_navigation::POS_CONTROL_MODE) return false;
+        reason = "nonfinite normal acceleration or holding command";
+        if(!std::isfinite(normal_raw) || !original.allFinite() || !holding.allFinite()) return false;
+        normal_selected = std::clamp(normal_raw, -normal_acceleration_limit_, normal_acceleration_limit_);
+        limited = normal_selected != normal_raw;
+        // Replace normal P/D; keep limited tangential output and normal I/feedforward once.
+        const Eigen::Vector2d selected = original + horizontal * (horizontal.dot(holding - original) + normal_selected);
+        target_acc_w.setX(std::clamp(selected.x(), -pid_controllers_.at(X).getLimitSum(), pid_controllers_.at(X).getLimitSum()));
+        target_acc_w.setY(std::clamp(selected.y(), -pid_controllers_.at(Y).getLimitSum(), pid_controllers_.at(Y).getLimitSum()));
+        reason = "blade-normal feedback applied";
+        return true;
+      }();
+      // P/I/D fields remain the underlying CoG PID terms; totals include the blade-normal replacement.
+      pid_msg_.x.total.at(0) = target_acc_w.x();
+      pid_msg_.y.total.at(0) = target_acc_w.y();
+      if(contact_status_stamp_ == 0 || now < contact_status_stamp_ || now - contact_status_stamp_ >= .1)
+      {
+        diagnostic_msgs::DiagnosticArray array;
+        array.header.stamp = ros::Time::now();
+        diagnostic_msgs::DiagnosticStatus status;
+        status.name = nh_.getNamespace() + "/controller/contact_tracking";
+        status.level = contact_tracking_active_ && !applied ? diagnostic_msgs::DiagnosticStatus::WARN : diagnostic_msgs::DiagnosticStatus::OK;
+        status.message = reason;
+        auto value = [&](const std::string& key, auto data)
+        {
+          diagnostic_msgs::KeyValue item;
+          item.key = key;
+          std::ostringstream text; text << std::setprecision(17) << data; item.value = text.str();
+          status.values.push_back(item);
+        };
+        value("contact_gain_mode_active", contact_tracking_active_); value("blade_feedback_applied", applied);
+        value("fallback_reason", applied ? "none" : reason); value("normal_position_error_m", error);
+        value("normal_velocity_error_m_s", error_rate); value("blade_normal_angle_rad", normal_angle);
+        value("normal_acceleration_raw_m_s2", normal_raw); value("normal_acceleration_selected_m_s2", normal_selected);
+        value("selected_acceleration_world_x_m_s2", target_acc_w.x()); value("selected_acceleration_world_y_m_s2", target_acc_w.y());
+        value("effective_roll_d_gain", pid_controllers_.at(ROLL).getDGain()); value("normal_dynamic_limited", limited);
+        value("pid_component_meaning", "original CoG PID terms; X/Y total is the selected command");
+        array.status.push_back(status);
+        contact_tracking_pub_.publish(array);
+        contact_status_stamp_ = now;
+      }
+    }
     tf::Vector3 target_acc_dash = (tf::Matrix3x3(tf::createQuaternionFromYaw(rpy_.z()))).inverse() * target_acc_w;
     tf::Vector3 target_acc_cog = uav_rot.inverse() * target_acc_w;
     Eigen::VectorXd target_wrench_acc_cog = Eigen::VectorXd::Zero(6);
@@ -397,6 +532,21 @@ namespace aerial_robot_control
     torque_allocation_matrix_inv_pub_.publish(torque_allocation_matrix_inv_msg);
   }
 
+  void GimbalrotorController::updateContactGains(bool active)
+  {
+    auto& roll = pid_controllers_.at(ROLL);
+    // Runtime edits affect the active mode; contact edits must not replace saved flight tuning.
+    if(contact_tracking_active_) contact_roll_d_gain_ = roll.getDGain();
+    if(active == contact_tracking_active_) return;
+    if(active)
+    {
+      flight_roll_d_gain_ = roll.getDGain();
+      roll.setDGain(contact_roll_d_gain_);
+    }
+    else roll.setDGain(flight_roll_d_gain_);
+    contact_tracking_active_ = active;
+  }
+
   void GimbalrotorController::setAttitudeGains()
   {
     spinal::RollPitchYawTerms rpy_gain_msg; //for rosserial
@@ -409,7 +559,9 @@ namespace aerial_robot_control
     rpy_gain_msg.motors.at(0).pitch_i = pid_controllers_.at(PITCH).getIGain() * 1000;
     rpy_gain_msg.motors.at(0).pitch_d = pid_controllers_.at(PITCH).getDGain() * 1000;
     rpy_gain_msg.motors.at(0).yaw_d = pid_controllers_.at(YAW).getDGain() * 1000;
+    if(rpy_gain_msg.motors == attitude_gains_.motors) return;
     rpy_gain_pub_.publish(rpy_gain_msg);
+    attitude_gains_ = rpy_gain_msg;
   }
 } //namespace aerial_robot_controller
 

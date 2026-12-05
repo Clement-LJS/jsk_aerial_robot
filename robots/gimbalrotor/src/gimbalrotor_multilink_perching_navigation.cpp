@@ -498,6 +498,7 @@ bool GimbalrotorMultilinkPerchingNavigator::tryLockPerching(const std::string& r
   nominal_ = destination_ = proposed_ = applied_ = locked_q_ = measured_.q;
   nominal_rate_ = proposed_rate_ = applied_rate_ = applied_acceleration_ = Vector::Zero(nominal_.size());
   applied_state_ = initial;
+  reference_body_velocity_.setZero();
   if(positioning_) servo_ = candidate_servo;
   commitFixedContactLock(tfVector(applied_state_.cog.translation()), perching_geometry::tfQuaternion(applied_state_.cog.linear()),
                          tfVector(pivot_.translation()));
@@ -521,6 +522,7 @@ void GimbalrotorMultilinkPerchingNavigator::resetMotion()
   relief_recovering_ = false;
   feed_request_.reset();
   reference_velocity_.setZero(); reference_acceleration_.setZero();
+  reference_body_velocity_.setZero();
   reference_omega_.setZero(); reference_angular_acceleration_.setZero();
   servo_.reset(); phase_ = "FREE_FLIGHT"; prepared_motion_ = paused_ = false;
 }
@@ -1219,6 +1221,8 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
         Eigen::Vector3d((omega - state.cog.linear().transpose() * applied_state_.cog.linear() * reference_omega_) / cycle_dt_) :
         Eigen::Vector3d::Zero();
     reference_velocity_ = velocity; reference_omega_ = omega;
+    reference_body_velocity_ = derivative ? Eigen::Vector3d((state.body.translation() - applied_state_.body.translation()) / cycle_dt_) :
+        Eigen::Vector3d::Zero();
     applied_ = candidate; applied_state_ = state; applied_pitch_offset_ = pitch_offset; applied_offset_rate_ = rate;
     if(proposal_valid_)
     {
@@ -1268,6 +1272,7 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
     nominal_rate_.setZero(); body_rate_ = 0;
     applied_rate_.setZero(); applied_acceleration_.setZero(); applied_offset_rate_ = 0;
     reference_velocity_.setZero(); reference_acceleration_.setZero();
+    reference_body_velocity_.setZero();
     reference_omega_.setZero(); reference_angular_acceleration_.setZero();
     rezero_stable_since_ = 0;
     status_ = fresh ? "coordinated reference rejected; holding last feasible output" : "waiting for motion feedback";
@@ -1310,6 +1315,16 @@ void GimbalrotorMultilinkPerchingNavigator::publishApplied()
   tf::matrixTFToEigen(estimator_->getOrientation(Frame::BASELINK, estimate_mode_), current);
   current = (current * relative.transpose()).eval();
   setTargetAngAcc(tfVector(current.transpose() * applied_state_.cog.linear() * reference_angular_acceleration_));
+}
+
+bool GimbalrotorMultilinkPerchingNavigator::bodyReference(Pose& body, Eigen::Vector3d& velocity, Eigen::Vector3d& omega) const
+{
+  std::lock_guard<std::recursive_mutex> lock(perching_state_mutex_);
+  if(!perching_locked_ || applied_stamp_ == 0) return false;
+  body = applied_state_.body;
+  velocity = reference_body_velocity_;
+  omega = applied_state_.cog.linear() * reference_omega_;
+  return true;
 }
 
 bool GimbalrotorMultilinkPerchingNavigator::jointCommand(sensor_msgs::JointState& command) const
