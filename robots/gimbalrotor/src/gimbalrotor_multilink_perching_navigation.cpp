@@ -1073,8 +1073,8 @@ bool GimbalrotorMultilinkPerchingNavigator::applyPerchingReference(double pitch_
       // Valid unloading can end retreat before reaching its old measured origin.
       relief_recovering_ = true;
   }
-  const bool retreat = cutting_feed && load_valid && !relief_recovering_ &&
-      ((pitch_offset < 0 && rate < 0) || forward_rate_limit <= 0);
+  // Ordinary spring compliance does not start a measured-origin relief episode.
+  const bool retreat = cutting_feed && load_valid && !relief_recovering_ && forward_rate_limit <= 0;
   if(fresh && applied_stamp_ > 0 && retreat && !relief_origin_)
   {
     const Eigen::Matrix3d nominal_body = applied_state_.body.linear() *

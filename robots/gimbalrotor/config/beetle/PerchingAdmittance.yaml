@@ -151,7 +151,7 @@
         contact_off_threshold: 0.25
         # Trial onset: Dec 5 unloaded/early-feed filtered residual stayed within about +/-0.24 N m.
         cutting_working_torque: 0.45
-        cutting_max_torque: 3.0
+        cutting_max_torque: 5.0
         cutting_recovery_rate: 0.00174532925 # 0.1 deg/s, shared with nominal forward travel.
         contact_on_duration: 0.1
         contact_off_duration: 0.2
