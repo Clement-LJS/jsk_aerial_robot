@@ -2,6 +2,8 @@
 <robot
     xmlns:xacro="http://www.ros.org/wiki/xacro" name="gimbalrotor_link" >
   <xacro:arg name="use_saw" default="true"/>
+  <xacro:arg name="saw_reverse" default="true"/>
+
   <xacro:arg name="use_hand" default="false"/>
 
   <xacro:arg name="use_yaw_joint" default="false"/>
@@ -228,38 +230,69 @@
   </link> -->
 
   <xacro:if value="$(arg use_saw)">
-    <!-- saw link  -->
-    <link name="saw">
-      <inertial>
-        <origin xyz="0.35108 -0.0305 0.04114"/> <!-- for no gear, direct motor -->
-	      <!-- <origin xyz="0.31654 0.00003 0.03656"/> --> <!-- for gear bankin-->
-	      <mass value="0.37"/> <!-- for no gear, direct motor -->
-        <!-- <mass value="0.423690"/> --> <!-- for gear bankin-->
-        <inertia
-          ixx="0.00050337103" ixy="-0.00027014591" ixz="0.00036440456"
-          iyy="0.00246854959" iyz="-0.00016404750"
-          izz="0.00230725723"/> <!-- for no gear, direct motor -->
+    <xacro:unless value="$(arg saw_reverse)">
+      <!-- saw link  -->
+      <link name="saw">
+        <inertial>
+          <origin xyz="0.35108 -0.0305 0.04114"/> <!-- for no gear, direct motor -->
+          <!-- <origin xyz="0.31654 0.00003 0.03656"/> --> <!-- for gear bankin-->
+          <mass value="0.37"/> <!-- for no gear, direct motor -->
+          <!-- <mass value="0.423690"/> --> <!-- for gear bankin-->
+          <inertia
+            ixx="0.00050337103" ixy="-0.00027014591" ixz="0.00036440456"
+            iyy="0.00246854959" iyz="-0.00016404750"
+            izz="0.00230725723"/> <!-- for no gear, direct motor -->
 
-          <!-- ixx="0.0004659" ixy="-0.00014505" ixz="0.0002106"
-          iyy="0.0023921" iyz="-0.00000324"
-          izz="0.00222804"/> --> <!-- for gear bankin-->
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry>
-          <mesh filename="package://gimbalrotor/urdf/beetle/mesh/urdf_saw_asm_nogear.STL" scale="0.001 0.001 0.001"/> <!-- for no gear, direct motor -->
-          <!-- <mesh filename="package://gimbalrotor/urdf/beetle/mesh/fullassem_pochitab.STL" scale="0.001 0.001 0.001"/> --> <!-- for gear bankin-->
-        </geometry>
-      </visual>
-      <collision>
-        <origin xyz="0.236 0.024 0.039" rpy="0 0 0"/>
-        <geometry>
-          <box size="0.471 0.134 0.153"/>
-        </geometry>
-      </collision>
-    </link>
+            <!-- ixx="0.0004659" ixy="-0.00014505" ixz="0.0002106"
+            iyy="0.0023921" iyz="-0.00000324"
+            izz="0.00222804"/> --> <!-- for gear bankin-->
+        </inertial>
+        <visual>
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+            <mesh filename="package://gimbalrotor/urdf/beetle/mesh/urdf_saw_asm_nogear.STL" scale="0.001 0.001 0.001"/> <!-- for no gear, direct motor -->
+            <!-- <mesh filename="package://gimbalrotor/urdf/beetle/mesh/fullassem_pochitab.STL" scale="0.001 0.001 0.001"/> --> <!-- for gear bankin-->
+          </geometry>
+        </visual>
+        <collision>
+          <origin xyz="0.236 0.024 0.039" rpy="0 0 0"/>
+          <geometry>
+            <box size="0.471 0.134 0.153"/>
+          </geometry>
+        </collision>
+      </link>
+    </xacro:unless>
+
+
+    <xacro:if value="$(arg saw_reverse)">
+      <link name="saw_reverse">
+        <inertial>
+          <origin xyz="0.34754 0.02995 0.04068"/>
+          <mass value="0.35946"/>
+          <inertia
+            ixx="0.00051393526" ixy="0.00030640644" ixz="0.00041624992"
+            iyy="0.00287860427" iyz="0.00016846281"
+            izz="0.00271361145"/>
+        </inertial>
+        <visual>
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+            <mesh filename="package://gimbalrotor/urdf/beetle/mesh/urdf_saw_asm_reverse.STL" scale="0.001 0.001 0.001"/>
+          </geometry>
+        </visual>
+        <collision>
+          <origin xyz="0.236 0.024 0.039" rpy="0 0 0"/>
+          <geometry>
+            <box size="0.471 0.134 0.153"/>
+          </geometry>
+        </collision>
+      </link>
+    </xacro:if>
   </xacro:if>
   
+
+
+
   <xacro:if value="$(arg use_hand)">
     ## passive hand link
     <link name="passive_hand_link">
@@ -639,12 +672,23 @@
   </joint> -->
 
   <xacro:if value="$(arg use_saw)">
-    <joint name="saw_joint" type="fixed">
-      <child link="saw"/>
-      <parent link="base_link"/>
-      <origin xyz="0.05918 0.00025 0.01700" rpy="0 0 0"/>
-      <axis xyz="0 0 0"/>
-    </joint>
+    <xacro:unless value="$(arg saw_reverse)">
+      <joint name="saw_joint" type="fixed">
+        <child link="saw"/>
+        <parent link="base_link"/>
+        <origin xyz="0.05918 0.00025 0.01700" rpy="0 0 0"/>
+        <axis xyz="0 0 0"/>
+      </joint>
+    </xacro:unless>
+
+    <xacro:if value="$(arg saw_reverse)">
+      <joint name="saw_reverse_joint" type="fixed">
+        <child link="saw_reverse"/>
+        <parent link="base_link"/>
+        <origin xyz="0.05918 0.00025 0.01700" rpy="0 0 0"/>
+        <axis xyz="0 0 0"/>
+      </joint>
+    </xacro:if>
   </xacro:if>
 
   <!-- The marker is robot-attached; the environment hinge exists only at lock. -->
