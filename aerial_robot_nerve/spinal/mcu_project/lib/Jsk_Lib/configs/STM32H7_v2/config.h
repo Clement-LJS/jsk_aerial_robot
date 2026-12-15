@@ -46,6 +46,7 @@
 #define BARO_FLAG 1
 //2.1.3 GPS Sensor
 #define GPS_FLAG 0
+#define SAW_INA228_FLAG 1 // Optional saw ESC input monitor on I2C3
 //2.1.3 Direct Servo Control
 #define SERVO_FLAG 1
 #define DYNAMIXEL 1

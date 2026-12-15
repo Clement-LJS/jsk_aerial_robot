@@ -44,6 +44,12 @@
 
 #include "battery_status/battery_status.h"
 
+#if SAW_INA228_FLAG
+#include <cstdio>
+#include <std_msgs/Float32.h>
+#include "sensors/power_monitor/ina228.h"
+#endif
+
 #include "servo/servo.h"
 
 #include "state_estimate/state_estimate.h"
@@ -124,6 +130,14 @@ Baro baro_;
 GPS gps_;
 BatteryStatus battery_status_;
 
+#if SAW_INA228_FLAG
+static INA228 saw_monitor_(&hi2c3, 0x45, 0.0002f); // Matek BAT+ to ESC+ is positive current
+static std_msgs::Float32 saw_voltage_msg_, saw_current_msg_, saw_power_msg_;
+static ros::Publisher saw_voltage_pub_("saw_esc_voltage", &saw_voltage_msg_);
+static ros::Publisher saw_current_pub_("saw_esc_current", &saw_current_msg_);
+static ros::Publisher saw_power_pub_("saw_esc_power", &saw_power_msg_);
+#endif
+
 /* servo instance */
 DirectServo servo_;
 DShot dshot_;
@@ -160,6 +174,9 @@ void ServoTaskCallback(void const * argument);
 void coreTaskEvokeCb(void const * argument);
 
 /* USER CODE BEGIN PFP */
+#if SAW_INA228_FLAG
+static void sawMeasurementTask(void const * argument);
+#endif
 
 /* USER CODE END PFP */
 
@@ -274,6 +291,12 @@ int main(void)
   estimator_.init(&imu_, &baro_, &gps_, &nh_);  // imu + baro + gps => att + alt + pos(xy)
 #endif
 
+#if SAW_INA228_FLAG
+  nh_.advertise(saw_voltage_pub_);
+  nh_.advertise(saw_current_pub_);
+  nh_.advertise(saw_power_pub_);
+#endif
+
   FlashMemory::read(); //IMU calib data (including IMU in neurons)
 
   DirectServo* servoptr = nullptr;
@@ -366,6 +389,10 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+#if SAW_INA228_FLAG
+  osThreadDef(sawMeasurement, sawMeasurementTask, osPriorityIdle, 0, 256);
+  osThreadCreate(osThread(sawMeasurement), NULL);
+#endif
   /* USER CODE END RTOS_THREADS */
 
   /* Start scheduler */
@@ -1177,6 +1204,116 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+#if SAW_INA228_FLAG
+static void sawMeasurementTask(void const * argument)
+{
+  const uint32_t poll_interval_ms = 10;
+  const uint32_t config_interval_ms = 1000;
+  const uint32_t rate_interval_ms = 5000;
+
+  const char* disabled_reason = nullptr;
+  bool configured = false;
+  // External magnetometer selection takes precedence over the optional I2C3 monitor.
+  if (imu_.usesExternalMag())
+    disabled_reason = "INA228 disabled: I2C3 reserved for external magnetometer";
+  else
+    {
+      const auto result = saw_monitor_.init();
+      if (result == INA228::InitResult::NoResponse)
+        disabled_reason = "INA228 disabled: no response to ID probe";
+      else if (result == INA228::InitResult::UnsupportedDevice)
+        disabled_reason = "INA228 disabled: unsupported I2C device ID";
+      configured = result == INA228::InitResult::Ready;
+    }
+
+  if (disabled_reason)
+    {
+      while (!nh_.connected() || FlashMemory::isLock()) osDelay(100);
+      nh_.logwarn(disabled_reason);
+      osThreadTerminate(osThreadGetId());
+      return;
+    }
+
+  bool fault_reported = false;
+  uint32_t last_poll = osKernelSysTick();
+  uint32_t last_config_check = last_poll;
+  uint32_t rate_start = last_poll;
+  uint32_t fresh_pairs = 0;
+
+  for (;;)
+    {
+      const uint32_t elapsed = osKernelSysTick() - last_poll;
+      osDelay(elapsed < poll_interval_ms ? poll_interval_ms - elapsed : poll_interval_ms);
+      last_poll = osKernelSysTick();
+
+      if (!nh_.connected() || FlashMemory::isLock())
+        {
+          osDelay(100);
+          continue;
+        }
+
+      if (configured && last_poll - last_config_check >= config_interval_ms)
+        {
+          configured = saw_monitor_.configurationMatches();
+          last_config_check = osKernelSysTick();
+        }
+
+      if (!configured)
+        {
+          if (!fault_reported)
+            {
+              nh_.logwarn("INA228 saw ESC measurement unavailable");
+              fault_reported = true;
+            }
+
+          if (osKernelSysTick() - last_config_check >= config_interval_ms)
+            {
+              configured = saw_monitor_.init() == INA228::InitResult::Ready;
+              last_config_check = osKernelSysTick();
+            }
+          continue;
+        }
+
+      float voltage, current;
+      const auto result = saw_monitor_.read(voltage, current);
+      if (result == INA228::SampleResult::Fault)
+        {
+          configured = false;
+          last_config_check = osKernelSysTick();
+          continue;
+        }
+      if (!nh_.connected() || FlashMemory::isLock()) continue;
+
+      if (result == INA228::SampleResult::Fresh)
+        {
+          fault_reported = false;
+          saw_voltage_msg_.data = voltage;
+          saw_current_msg_.data = current;
+          saw_power_msg_.data = voltage * current;
+          saw_voltage_pub_.publish(&saw_voltage_msg_);
+          saw_current_pub_.publish(&saw_current_msg_);
+          saw_power_pub_.publish(&saw_power_msg_);
+          ++fresh_pairs;
+        }
+
+      const uint32_t now = osKernelSysTick();
+      const uint32_t rate_elapsed = now - rate_start;
+      if (rate_elapsed >= rate_interval_ms)
+        {
+          if (fresh_pairs && nh_.connected() && !FlashMemory::isLock())
+            {
+              char message[48];
+              const unsigned long rate = 1000UL * fresh_pairs / rate_elapsed;
+              std::snprintf(message, sizeof(message), "INA228 saw ESC: %lu fresh pairs/s", rate);
+              nh_.loginfo(message);
+            }
+          rate_start = now;
+          fresh_pairs = 0;
+        }
+    }
+}
+#endif
 
 /* USER CODE END 4 */
 
