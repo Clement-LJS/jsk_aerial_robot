@@ -16,7 +16,8 @@ constexpr uint16_t DIAG_ALATCH = 0x8000;
 constexpr uint16_t DIAG_CNVRF = 0x0002;
 constexpr uint16_t DIAG_MEMSTAT = 0x0001;
 constexpr uint16_t DIAG_VALID = DIAG_ALATCH | DIAG_MEMSTAT;
-constexpr uint32_t I2C_TIMEOUT_MS = 2;
+// HAL counts time spent preempted by higher-priority tasks during a transfer.
+constexpr uint32_t I2C_TIMEOUT_MS = 10;
 
 // Indexed by INA228::Step. DIAG_ALRT is read at three distinct points.
 constexpr uint8_t registers[] = {
@@ -51,6 +52,9 @@ INA228::InitResult INA228::init()
 bool INA228::configurationMatches()
 {
   diagnostics_.valid = 0;
+#if defined(DEBUG) && SAW_INA228_FLAG
+  diagnostics_.codes = {};
+#endif
   return readRegister(Config) && matches(Config, CONFIG_VALUE) &&
          readRegister(AdcConfig) && matches(AdcConfig, ADC_CONFIG_VALUE);
 }
@@ -58,6 +62,9 @@ bool INA228::configurationMatches()
 INA228::SampleResult INA228::read(float& voltage, float& current)
 {
   diagnostics_.valid = 0;
+#if defined(DEBUG) && SAW_INA228_FLAG
+  diagnostics_.codes = {};
+#endif
   if (!readRegister(PreDiag) || !matches(PreDiag, DIAG_VALID, DIAG_VALID))
     return SampleResult::Fault;
   if (!(diagnostics_.values[PreDiag] & DIAG_CNVRF))
@@ -98,6 +105,21 @@ INA228::SampleResult INA228::read(float& voltage, float& current)
 bool INA228::recordTransfer(Step step, uint8_t bytes, HAL_StatusTypeDef status)
 {
   diagnostics_.error = status == HAL_OK ? 0 : HAL_I2C_GetError(hi2c_);
+#if defined(DEBUG) && SAW_INA228_FLAG
+  auto& transfer = diagnostics_.transfer;
+  if (status != HAL_OK)
+    {
+      transfer.end_ms = HAL_GetTick();
+      transfer.isr_after = hi2c_->Instance->ISR;
+      transfer.xfer_count = hi2c_->XferCount;
+      transfer.dt_ms = transfer.end_ms - transfer.start_ms;
+      transfer.busy_before = (transfer.isr_before & I2C_ISR_BUSY) != 0;
+      transfer.busy_after = (transfer.isr_after & I2C_ISR_BUSY) != 0;
+      transfer.error_may_be_stale = status == HAL_BUSY;
+    }
+  else
+    transfer = {}; // A failed comparison has no transfer failure data.
+#endif
   diagnostics_.status = status;
   diagnostics_.step = step;
   diagnostics_.reg = registers[step];
@@ -122,6 +144,10 @@ bool INA228::matches(Step step, uint16_t expected, uint16_t mask)
 bool INA228::readRegister(Step step)
 {
   uint8_t data[2];
+#if defined(DEBUG) && SAW_INA228_FLAG
+  diagnostics_.transfer.start_ms = HAL_GetTick();
+  diagnostics_.transfer.isr_before = hi2c_->Instance->ISR;
+#endif
   const auto status = HAL_I2C_Mem_Read(hi2c_, hal_address_, registers[step], I2C_MEMADD_SIZE_8BIT,
                                       data, sizeof(data), I2C_TIMEOUT_MS);
   if (!recordTransfer(step, sizeof(data), status)) return false;
@@ -134,6 +160,10 @@ bool INA228::writeRegister(Step step, uint16_t value)
 {
   uint8_t data[2] = {uint8_t(value >> 8), uint8_t(value)};
   diagnostics_.values[step] = value;
+#if defined(DEBUG) && SAW_INA228_FLAG
+  diagnostics_.transfer.start_ms = HAL_GetTick();
+  diagnostics_.transfer.isr_before = hi2c_->Instance->ISR;
+#endif
   const auto status = HAL_I2C_Mem_Write(hi2c_, hal_address_, registers[step], I2C_MEMADD_SIZE_8BIT,
                                        data, sizeof(data), I2C_TIMEOUT_MS);
   return recordTransfer(step, sizeof(data), status);
@@ -142,11 +172,27 @@ bool INA228::writeRegister(Step step, uint16_t value)
 bool INA228::readConversion(Step step, uint32_t& code)
 {
   uint8_t data[3];
+#if defined(DEBUG) && SAW_INA228_FLAG
+  diagnostics_.transfer.start_ms = HAL_GetTick();
+  diagnostics_.transfer.isr_before = hi2c_->Instance->ISR;
+#endif
   const auto status = HAL_I2C_Mem_Read(hi2c_, hal_address_, registers[step], I2C_MEMADD_SIZE_8BIT,
                                       data, sizeof(data), I2C_TIMEOUT_MS);
   if (!recordTransfer(step, sizeof(data), status)) return false;
 
   const uint32_t raw = (uint32_t(data[0]) << 16) | (uint32_t(data[1]) << 8) | uint32_t(data[2]);
   code = raw >> 4;
+#if defined(DEBUG) && SAW_INA228_FLAG
+  if (step == Shunt)
+    {
+      diagnostics_.codes.shunt_code = code;
+      diagnostics_.codes.shunt_valid = true;
+    }
+  else
+    {
+      diagnostics_.codes.bus_code = code;
+      diagnostics_.codes.bus_valid = true;
+    }
+#endif
   return true;
 }

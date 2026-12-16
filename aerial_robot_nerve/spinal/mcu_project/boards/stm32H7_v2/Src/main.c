@@ -1206,6 +1206,67 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 #if SAW_INA228_FLAG
+enum Ina228Context { None, Startup, Retry, Periodic, Sample };
+
+#ifdef DEBUG
+struct alignas(32) Ina228Debug
+{
+  enum StartupState { NotRun, ExternalMag, Probed };
+  struct
+  {
+    StartupState state;
+    INA228::InitResult result;
+    INA228::Diagnostics diagnostics;
+  } startup;
+  bool configured;
+  INA228::Diagnostics last_ready;
+
+  struct Fault
+  {
+    bool valid;
+    Ina228Context context;
+    uint32_t tick_ms;
+    bool scl_after, sda_after, write;
+    INA228::Diagnostics diagnostics;
+  } first_fault, last_fault;
+
+  uint32_t sample_count, fresh_count, last_fresh_ms;
+  uint32_t shunt_code, bus_code;
+  float voltage_V, current_A;
+  uint16_t pre_diag, post_diag;
+  uint32_t rejected[INA228::RejectionCount];
+};
+
+static Ina228Debug ina228_debug_{};
+
+static void cleanIna228Debug()
+{
+  // The aligned type occupies whole D-cache lines in RAM_D1. SWD reads RAM directly.
+  SCB_CleanDCache_by_Addr(reinterpret_cast<uint32_t*>(&ina228_debug_), sizeof(ina228_debug_));
+}
+
+static void captureIna228State(Ina228Context context, bool configured)
+{
+  const auto& d = saw_monitor_.diagnostics();
+  ina228_debug_.configured = configured;
+  if (configured)
+    ina228_debug_.last_ready = d;
+  else
+    {
+      auto& fault = ina228_debug_.last_fault;
+      fault.scl_after = (GPIOA->IDR & GPIO_PIN_8) != 0;
+      fault.sda_after = (GPIOC->IDR & GPIO_PIN_9) != 0;
+      fault.tick_ms = d.status == HAL_OK ? HAL_GetTick() : d.transfer.end_ms;
+      fault.context = context;
+      fault.write = d.step >= INA228::WriteConfig && d.step <= INA228::WriteAdc;
+      fault.diagnostics = d;
+      fault.valid = true;
+      if (!ina228_debug_.first_fault.valid) ina228_debug_.first_fault = fault;
+    }
+  cleanIna228Debug();
+}
+#endif
+
 // Called only by the measurement task, after the last transaction of an attempt.
 static void logIna228Attempt(const char* context, bool initialization, bool configured, char (&message)[128])
 {
@@ -1266,6 +1327,16 @@ static void logIna228Attempt(const char* context, bool initialization, bool conf
                     write ? "intended" : "value", value, statuses[d.status], static_cast<unsigned long>(d.error));
     }
   if (nh_.connected() && !FlashMemory::isLock()) nh_.logwarn(message);
+#ifdef DEBUG
+  if (d.status != HAL_OK && nh_.connected() && !FlashMemory::isLock())
+    {
+      const auto& transfer = d.transfer;
+      std::snprintf(message, sizeof(message), "INA228 %s dt_ms=%lu ISR=0x%08lX->0x%08lX BUSY=%u->%u", context,
+                    static_cast<unsigned long>(transfer.dt_ms), static_cast<unsigned long>(transfer.isr_before),
+                    static_cast<unsigned long>(transfer.isr_after), unsigned(transfer.busy_before), unsigned(transfer.busy_after));
+      nh_.logwarn(message);
+    }
+#endif
 }
 
 static void sawMeasurementTask(void const * argument)
@@ -1274,14 +1345,19 @@ static void sawMeasurementTask(void const * argument)
   const uint32_t config_interval_ms = 1000;
   const uint32_t rate_interval_ms = 5000;
 
-  enum Pending { None, Startup, Retry, Periodic, Sample };
-  Pending pending = None;
+  Ina228Context pending = None;
   static char message[128];
   const char* disabled_reason = nullptr;
   bool configured = false;
   // External magnetometer selection takes precedence over the optional I2C3 monitor.
   if (imu_.usesExternalMag())
-    disabled_reason = "INA228 disabled: I2C3 reserved for external magnetometer";
+    {
+      disabled_reason = "INA228 disabled: I2C3 reserved for external magnetometer";
+#ifdef DEBUG
+      ina228_debug_.startup.state = Ina228Debug::ExternalMag;
+      cleanIna228Debug();
+#endif
+    }
   else
     {
       const auto result = saw_monitor_.init();
@@ -1291,6 +1367,12 @@ static void sawMeasurementTask(void const * argument)
       else if (result == INA228::InitResult::UnsupportedDevice)
         disabled_reason = "INA228 disabled: unsupported I2C device ID";
       configured = result == INA228::InitResult::Ready;
+#ifdef DEBUG
+      ina228_debug_.startup.state = Ina228Debug::Probed;
+      ina228_debug_.startup.result = result;
+      ina228_debug_.startup.diagnostics = saw_monitor_.diagnostics();
+      captureIna228State(pending, configured);
+#endif
     }
 
   if (disabled_reason)
@@ -1359,6 +1441,9 @@ static void sawMeasurementTask(void const * argument)
           if (!configured)
             {
               pending = Periodic;
+#ifdef DEBUG
+              captureIna228State(pending, configured);
+#endif
               continue;
             }
         }
@@ -1370,17 +1455,41 @@ static void sawMeasurementTask(void const * argument)
               configured = saw_monitor_.init() == INA228::InitResult::Ready;
               pending = Retry;
               last_config_check = osKernelSysTick();
+#ifdef DEBUG
+              captureIna228State(pending, configured);
+#endif
             }
           continue;
         }
 
       float voltage, current;
       const auto result = saw_monitor_.read(voltage, current);
+#ifdef DEBUG
+      ++ina228_debug_.sample_count;
+      const auto& d = saw_monitor_.diagnostics();
+      if (result == INA228::SampleResult::Fresh)
+        {
+          ina228_debug_.shunt_code = d.codes.shunt_code;
+          ina228_debug_.bus_code = d.codes.bus_code;
+          ina228_debug_.voltage_V = voltage;
+          ina228_debug_.current_A = current;
+          ina228_debug_.pre_diag = d.values[INA228::PreDiag];
+          ina228_debug_.post_diag = d.values[INA228::PostDiag];
+          ina228_debug_.last_fresh_ms = HAL_GetTick();
+          ++ina228_debug_.fresh_count;
+          if (ina228_debug_.fresh_count == 1) cleanIna228Debug();
+        }
+      else if (result == INA228::SampleResult::NoSample)
+        ++ina228_debug_.rejected[d.rejection];
+#endif
       if (result == INA228::SampleResult::Fault)
         {
           pending = Sample;
           configured = false;
           last_config_check = osKernelSysTick();
+#ifdef DEBUG
+          captureIna228State(pending, configured);
+#endif
           continue;
         }
       if (!nh_.connected() || FlashMemory::isLock()) continue;
@@ -1423,6 +1532,9 @@ static void sawMeasurementTask(void const * argument)
               nh_.logwarn(message);
             }
           for (auto& count : rejected) count = 0;
+#ifdef DEBUG
+          cleanIna228Debug();
+#endif
           rate_start = now;
           fresh_pairs = 0;
         }

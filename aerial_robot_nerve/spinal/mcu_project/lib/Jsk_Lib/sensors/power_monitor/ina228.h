@@ -26,6 +26,20 @@ public:
     uint16_t valid;
     uint8_t reg, bytes;
     Rejection rejection;
+#if defined(DEBUG) && SAW_INA228_FLAG
+    struct
+    {
+      uint32_t start_ms, end_ms, dt_ms;
+      uint32_t isr_before, isr_after;
+      uint16_t xfer_count;
+      bool busy_before, busy_after, error_may_be_stale;
+    } transfer;
+    struct
+    {
+      uint32_t shunt_code, bus_code;
+      bool shunt_valid, bus_valid;
+    } codes;
+#endif
   };
 
   INA228(I2C_HandleTypeDef* hi2c, uint8_t address, float shunt_resistance)
