@@ -1206,12 +1206,77 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 #if SAW_INA228_FLAG
+// Called only by the measurement task, after the last transaction of an attempt.
+static void logIna228Attempt(const char* context, bool initialization, bool configured, char (&message)[128])
+{
+  const auto& d = saw_monitor_.diagnostics();
+  static const char* const statuses[] = {"HAL_OK", "HAL_ERROR", "HAL_BUSY", "HAL_TIMEOUT"};
+  static const char* const steps[] = {
+    "manufacturer", "device", "CONFIG", "DIAG_ALRT", "ADC_CONFIG", "CONFIG", "ADC_CONFIG",
+    "DIAG_ALRT", "DIAG_ALRT.pre", "VSHUNT", "VBUS", "DIAG_ALRT.post"
+  };
+
+  if (initialization)
+    {
+      static const INA228::Step fields[] = {
+        INA228::ManufacturerId, INA228::DeviceId, INA228::Config, INA228::AdcConfig, INA228::Diag
+      };
+      char values[5][7];
+      for (unsigned i = 0; i < 5; ++i)
+        {
+          const auto step = fields[i];
+          if (d.valid & (1U << step))
+            std::snprintf(values[i], sizeof(values[i]), "0x%04X", unsigned(d.values[step]));
+          else
+            std::snprintf(values[i], sizeof(values[i]), "%s", d.step == step ? "n/a" : "--");
+        }
+
+      const auto writeStatus = [&](INA228::Step step) {
+        if (d.valid & (1U << step)) return statuses[HAL_OK];
+        return d.step == step ? statuses[d.status] : "--";
+      };
+
+      std::snprintf(message, sizeof(message), "INA228 %s manufacturer=%s device=%s", context, values[0], values[1]);
+      if (nh_.connected() && !FlashMemory::isLock()) nh_.loginfo(message);
+      std::snprintf(message, sizeof(message), "INA228 %s writes CONFIG=%s DIAG_ALRT=%s ADC_CONFIG=%s", context,
+                    writeStatus(INA228::WriteConfig), writeStatus(INA228::WriteDiag), writeStatus(INA228::WriteAdc));
+      if (nh_.connected() && !FlashMemory::isLock()) nh_.loginfo(message);
+      std::snprintf(message, sizeof(message), "INA228 %s readback CONFIG=%s ADC_CONFIG=%s DIAG_ALRT=%s%s",
+                    context, values[2], values[3], values[4], configured ? " configured" : "");
+      if (nh_.connected() && !FlashMemory::isLock()) nh_.loginfo(message);
+    }
+
+  if (configured) return;
+
+  if (d.status == HAL_OK)
+    {
+      std::snprintf(message, sizeof(message),
+                    "INA228 %s failed step=%s.check reg=0x%02X HAL_OK actual=0x%04X mask=0x%04X expected=0x%04X",
+                    context, steps[d.step], unsigned(d.reg), unsigned(d.values[d.step]),
+                    unsigned(d.mask), unsigned(d.expected));
+    }
+  else
+    {
+      const bool write = d.step >= INA228::WriteConfig && d.step <= INA228::WriteAdc;
+      char value[7] = "n/a";
+      if (write) std::snprintf(value, sizeof(value), "0x%04X", unsigned(d.values[d.step]));
+      std::snprintf(message, sizeof(message),
+                    "INA228 %s failed step=%s.%s reg=0x%02X bytes=%u %s=%s HAL=%s error=0x%08lX",
+                    context, steps[d.step], write ? "write" : "read", unsigned(d.reg), unsigned(d.bytes),
+                    write ? "intended" : "value", value, statuses[d.status], static_cast<unsigned long>(d.error));
+    }
+  if (nh_.connected() && !FlashMemory::isLock()) nh_.logwarn(message);
+}
+
 static void sawMeasurementTask(void const * argument)
 {
   const uint32_t poll_interval_ms = 10;
   const uint32_t config_interval_ms = 1000;
   const uint32_t rate_interval_ms = 5000;
 
+  enum Pending { None, Startup, Retry, Periodic, Sample };
+  Pending pending = None;
+  static char message[128];
   const char* disabled_reason = nullptr;
   bool configured = false;
   // External magnetometer selection takes precedence over the optional I2C3 monitor.
@@ -1220,6 +1285,7 @@ static void sawMeasurementTask(void const * argument)
   else
     {
       const auto result = saw_monitor_.init();
+      pending = Startup;
       if (result == INA228::InitResult::NoResponse)
         disabled_reason = "INA228 disabled: no response to ID probe";
       else if (result == INA228::InitResult::UnsupportedDevice)
@@ -1231,15 +1297,20 @@ static void sawMeasurementTask(void const * argument)
     {
       while (!nh_.connected() || FlashMemory::isLock()) osDelay(100);
       nh_.logwarn(disabled_reason);
+      if (pending == Startup) logIna228Attempt("startup", true, false, message);
       osThreadTerminate(osThreadGetId());
       return;
     }
 
   bool fault_reported = false;
+  bool retry_config_reported = false;
+  static INA228::Diagnostics last_failure{};
+  uint32_t last_failure_log = 0;
   uint32_t last_poll = osKernelSysTick();
   uint32_t last_config_check = last_poll;
   uint32_t rate_start = last_poll;
   uint32_t fresh_pairs = 0;
+  unsigned rejected[INA228::RejectionCount] = {};
 
   for (;;)
     {
@@ -1253,23 +1324,51 @@ static void sawMeasurementTask(void const * argument)
           continue;
         }
 
+      // No transaction can overwrite the pending evidence before this point.
+      if (pending != None)
+        {
+          static const char* const contexts[] = {"", "startup", "retry", "periodic", "sample"};
+          if (configured)
+            {
+              if (pending == Startup || !retry_config_reported)
+                logIna228Attempt(contexts[pending], true, true, message);
+              retry_config_reported = pending == Retry;
+            }
+          else
+            {
+              const auto& d = saw_monitor_.diagnostics();
+              const bool changed = d.step != last_failure.step || d.status != last_failure.status ||
+                                   d.error != last_failure.error ||
+                                   (d.mask && d.values[d.step] != last_failure.values[d.step]);
+              if (!fault_reported || (changed && last_poll - last_failure_log >= rate_interval_ms))
+                {
+                  if (!fault_reported) nh_.logwarn("INA228 saw ESC measurement unavailable");
+                  logIna228Attempt(contexts[pending], pending == Startup || pending == Retry, false, message);
+                  last_failure = d;
+                  last_failure_log = last_poll;
+                  fault_reported = true;
+                }
+            }
+          pending = None;
+        }
+
       if (configured && last_poll - last_config_check >= config_interval_ms)
         {
           configured = saw_monitor_.configurationMatches();
           last_config_check = osKernelSysTick();
+          if (!configured)
+            {
+              pending = Periodic;
+              continue;
+            }
         }
 
       if (!configured)
         {
-          if (!fault_reported)
-            {
-              nh_.logwarn("INA228 saw ESC measurement unavailable");
-              fault_reported = true;
-            }
-
           if (osKernelSysTick() - last_config_check >= config_interval_ms)
             {
               configured = saw_monitor_.init() == INA228::InitResult::Ready;
+              pending = Retry;
               last_config_check = osKernelSysTick();
             }
           continue;
@@ -1279,6 +1378,7 @@ static void sawMeasurementTask(void const * argument)
       const auto result = saw_monitor_.read(voltage, current);
       if (result == INA228::SampleResult::Fault)
         {
+          pending = Sample;
           configured = false;
           last_config_check = osKernelSysTick();
           continue;
@@ -1287,7 +1387,6 @@ static void sawMeasurementTask(void const * argument)
 
       if (result == INA228::SampleResult::Fresh)
         {
-          fault_reported = false;
           saw_voltage_msg_.data = voltage;
           saw_current_msg_.data = current;
           saw_power_msg_.data = voltage * current;
@@ -1295,6 +1394,14 @@ static void sawMeasurementTask(void const * argument)
           saw_current_pub_.publish(&saw_current_msg_);
           saw_power_pub_.publish(&saw_power_msg_);
           ++fresh_pairs;
+          if (fault_reported && nh_.connected() && !FlashMemory::isLock())
+            nh_.loginfo("INA228 saw ESC measurement recovered on fresh pair");
+          fault_reported = false;
+          retry_config_reported = false;
+        }
+      else
+        {
+          ++rejected[saw_monitor_.diagnostics().rejection];
         }
 
       const uint32_t now = osKernelSysTick();
@@ -1303,11 +1410,19 @@ static void sawMeasurementTask(void const * argument)
         {
           if (fresh_pairs && nh_.connected() && !FlashMemory::isLock())
             {
-              char message[48];
               const unsigned long rate = 1000UL * fresh_pairs / rate_elapsed;
               std::snprintf(message, sizeof(message), "INA228 saw ESC: %lu fresh pairs/s", rate);
               nh_.loginfo(message);
             }
+          else if (!fresh_pairs && result == INA228::SampleResult::NoSample && nh_.connected() && !FlashMemory::isLock())
+            {
+              std::snprintf(message, sizeof(message),
+                            "INA228 no fresh pairs: not_ready=%u crossed=%u shunt_endpoint=%u bus_sign=%u",
+                            rejected[INA228::NotReady], rejected[INA228::Crossed],
+                            rejected[INA228::ShuntEndpoint], rejected[INA228::BusSign]);
+              nh_.logwarn(message);
+            }
+          for (auto& count : rejected) count = 0;
           rate_start = now;
           fresh_pairs = 0;
         }

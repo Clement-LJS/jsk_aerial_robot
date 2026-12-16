@@ -17,22 +17,32 @@ constexpr uint16_t DIAG_CNVRF = 0x0002;
 constexpr uint16_t DIAG_MEMSTAT = 0x0001;
 constexpr uint16_t DIAG_VALID = DIAG_ALATCH | DIAG_MEMSTAT;
 constexpr uint32_t I2C_TIMEOUT_MS = 2;
+
+// Indexed by INA228::Step. DIAG_ALRT is read at three distinct points.
+constexpr uint8_t registers[] = {
+  REG_MANUFACTURER_ID, REG_DEVICE_ID, REG_CONFIG, REG_DIAG_ALRT, REG_ADC_CONFIG, REG_CONFIG, REG_ADC_CONFIG,
+  REG_DIAG_ALRT, REG_DIAG_ALRT, REG_VSHUNT, REG_VBUS, REG_DIAG_ALRT
+};
 }
 
 INA228::InitResult INA228::init()
 {
-  uint16_t manufacturer_id, device_id;
-  if (!readRegister(REG_MANUFACTURER_ID, manufacturer_id) || !readRegister(REG_DEVICE_ID, device_id))
+  diagnostics_ = {};
+  if (!readRegister(ManufacturerId) || !readRegister(DeviceId))
     return InitResult::NoResponse;
-  if (manufacturer_id != 0x5449 || (device_id >> 4) != 0x228)
+  if (!matches(ManufacturerId, 0x5449) || !matches(DeviceId, 0x2280, 0xFFF0))
     return InitResult::UnsupportedDevice;
 
-  uint16_t diag;
-  if (!writeRegister(REG_CONFIG, CONFIG_VALUE) ||
-      !writeRegister(REG_DIAG_ALRT, DIAG_ALATCH) ||
-      !writeRegister(REG_ADC_CONFIG, ADC_CONFIG_VALUE) ||
-      !configurationMatches() ||
-      !readRegister(REG_DIAG_ALRT, diag) || (diag & DIAG_VALID) != DIAG_VALID)
+  if (!writeRegister(WriteConfig, CONFIG_VALUE) ||
+      !writeRegister(WriteDiag, DIAG_ALATCH) ||
+      !writeRegister(WriteAdc, ADC_CONFIG_VALUE))
+    return InitResult::ConfigurationError;
+
+  // configurationMatches also runs independently for periodic verification.
+  const uint16_t completed = diagnostics_.valid;
+  const bool config_ok = configurationMatches();
+  diagnostics_.valid |= completed;
+  if (!config_ok || !readRegister(Diag) || !matches(Diag, DIAG_VALID, DIAG_VALID))
     return InitResult::ConfigurationError;
 
   return InitResult::Ready;
@@ -40,27 +50,43 @@ INA228::InitResult INA228::init()
 
 bool INA228::configurationMatches()
 {
-  uint16_t config, adc_config;
-  return readRegister(REG_CONFIG, config) && config == CONFIG_VALUE &&
-         readRegister(REG_ADC_CONFIG, adc_config) && adc_config == ADC_CONFIG_VALUE;
+  diagnostics_.valid = 0;
+  return readRegister(Config) && matches(Config, CONFIG_VALUE) &&
+         readRegister(AdcConfig) && matches(AdcConfig, ADC_CONFIG_VALUE);
 }
 
 INA228::SampleResult INA228::read(float& voltage, float& current)
 {
-  uint16_t diag;
-  if (!readRegister(REG_DIAG_ALRT, diag) || (diag & DIAG_VALID) != DIAG_VALID)
+  diagnostics_.valid = 0;
+  if (!readRegister(PreDiag) || !matches(PreDiag, DIAG_VALID, DIAG_VALID))
     return SampleResult::Fault;
-  if (!(diag & DIAG_CNVRF))
-    return SampleResult::NoSample;
+  if (!(diagnostics_.values[PreDiag] & DIAG_CNVRF))
+    {
+      diagnostics_.rejection = Rejection::NotReady;
+      return SampleResult::NoSample;
+    }
 
   uint32_t shunt_code, bus_code;
-  if (!readConversion(REG_VSHUNT, shunt_code) || !readConversion(REG_VBUS, bus_code) ||
-      !readRegister(REG_DIAG_ALRT, diag) || (diag & DIAG_VALID) != DIAG_VALID)
+  if (!readConversion(Shunt, shunt_code) || !readConversion(Bus, bus_code) ||
+      !readRegister(PostDiag) || !matches(PostDiag, DIAG_VALID, DIAG_VALID))
     return SampleResult::Fault;
 
   // The first DIAG read cleared CNVRF. If set again, conversion crossed the pair.
-  if ((diag & DIAG_CNVRF) || shunt_code == 0x7FFFFU || shunt_code == 0x80000U || (bus_code & 0x80000U))
-    return SampleResult::NoSample;
+  if (diagnostics_.values[PostDiag] & DIAG_CNVRF)
+    {
+      diagnostics_.rejection = Rejection::Crossed;
+      return SampleResult::NoSample;
+    }
+  if (shunt_code == 0x7FFFFU || shunt_code == 0x80000U)
+    {
+      diagnostics_.rejection = Rejection::ShuntEndpoint;
+      return SampleResult::NoSample;
+    }
+  if (bus_code & 0x80000U)
+    {
+      diagnostics_.rejection = Rejection::BusSign;
+      return SampleResult::NoSample;
+    }
 
   const int32_t shunt_counts = (shunt_code & 0x80000U) ? int32_t(shunt_code) - 0x100000 : int32_t(shunt_code);
   const float shunt_voltage = float(shunt_counts) * 78.125e-9f;
@@ -69,27 +95,56 @@ INA228::SampleResult INA228::read(float& voltage, float& current)
   return SampleResult::Fresh;
 }
 
-bool INA228::readRegister(uint8_t reg, uint16_t& value)
+bool INA228::recordTransfer(Step step, uint8_t bytes, HAL_StatusTypeDef status)
 {
-  uint8_t data[2];
-  if (HAL_I2C_Mem_Read(hi2c_, hal_address_, reg, I2C_MEMADD_SIZE_8BIT, data, sizeof(data), I2C_TIMEOUT_MS) != HAL_OK)
-    return false;
-
-  value = (uint16_t(data[0]) << 8) | data[1];
+  diagnostics_.error = status == HAL_OK ? 0 : HAL_I2C_GetError(hi2c_);
+  diagnostics_.status = status;
+  diagnostics_.step = step;
+  diagnostics_.reg = registers[step];
+  diagnostics_.bytes = bytes;
+  diagnostics_.mask = 0;
+  if (status != HAL_OK) return false;
+  if (bytes == 2) diagnostics_.valid |= 1U << step;
   return true;
 }
 
-bool INA228::writeRegister(uint8_t reg, uint16_t value)
+bool INA228::matches(Step step, uint16_t expected, uint16_t mask)
 {
-  uint8_t data[2] = {uint8_t(value >> 8), uint8_t(value)};
-  return HAL_I2C_Mem_Write(hi2c_, hal_address_, reg, I2C_MEMADD_SIZE_8BIT, data, sizeof(data), I2C_TIMEOUT_MS) == HAL_OK;
+  if ((diagnostics_.values[step] & mask) == expected) return true;
+
+  diagnostics_.step = step;
+  diagnostics_.reg = registers[step];
+  diagnostics_.expected = expected;
+  diagnostics_.mask = mask;
+  return false;
 }
 
-bool INA228::readConversion(uint8_t reg, uint32_t& code)
+bool INA228::readRegister(Step step)
+{
+  uint8_t data[2];
+  const auto status = HAL_I2C_Mem_Read(hi2c_, hal_address_, registers[step], I2C_MEMADD_SIZE_8BIT,
+                                      data, sizeof(data), I2C_TIMEOUT_MS);
+  if (!recordTransfer(step, sizeof(data), status)) return false;
+
+  diagnostics_.values[step] = (uint16_t(data[0]) << 8) | data[1];
+  return true;
+}
+
+bool INA228::writeRegister(Step step, uint16_t value)
+{
+  uint8_t data[2] = {uint8_t(value >> 8), uint8_t(value)};
+  diagnostics_.values[step] = value;
+  const auto status = HAL_I2C_Mem_Write(hi2c_, hal_address_, registers[step], I2C_MEMADD_SIZE_8BIT,
+                                       data, sizeof(data), I2C_TIMEOUT_MS);
+  return recordTransfer(step, sizeof(data), status);
+}
+
+bool INA228::readConversion(Step step, uint32_t& code)
 {
   uint8_t data[3];
-  if (HAL_I2C_Mem_Read(hi2c_, hal_address_, reg, I2C_MEMADD_SIZE_8BIT, data, sizeof(data), I2C_TIMEOUT_MS) != HAL_OK)
-    return false;
+  const auto status = HAL_I2C_Mem_Read(hi2c_, hal_address_, registers[step], I2C_MEMADD_SIZE_8BIT,
+                                      data, sizeof(data), I2C_TIMEOUT_MS);
+  if (!recordTransfer(step, sizeof(data), status)) return false;
 
   const uint32_t raw = (uint32_t(data[0]) << 16) | (uint32_t(data[1]) << 8) | uint32_t(data[2]);
   code = raw >> 4;
