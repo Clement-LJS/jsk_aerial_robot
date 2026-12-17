@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Body-local pitch increments, with reference completion and optional dwell.
 
+Positive steps pitch down about body-local Y. Negative steps pitch up and require admittance off.
 Optional use_admittance performs unloaded tare/enable before the first jog.
 timeout_sec bounds startup and time without new reference progress, not total step duration.
 Interruption cancels this task's motion; completed references remain held.
@@ -125,15 +126,15 @@ def main():
             raise ValueError('~hold_duration_sec and ~interval_sec conflict; specify one hold duration')
         hold = alias
     count = rospy.get_param('~num_steps', 8)
-    if step <= 0 or not 0 < limit < math.pi or hold < 0:
-        raise ValueError('Require positive step_deg, nonnegative interval_sec, and 0 < body_pitch_limit_deg < 180')
+    if step == 0 or not 0 < limit < math.pi or hold < 0:
+        raise ValueError('Require nonzero step_deg, nonnegative interval_sec, and 0 < body_pitch_limit_deg < 180')
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError('~num_steps must be a positive integer')
     try:
         total = finite_number(step * count, 'Total requested angle')
     except OverflowError as exc:
         raise ValueError('Total requested travel must be finite') from exc
-    if total > limit:
+    if abs(total) > limit:
         raise ValueError('Requested total %+.6g deg exceeds body-pitch command limit %.6g deg' %
                          (math.degrees(total), math.degrees(limit)))
     ns = rospy.get_param('~robot_namespace', '/gimbalrotor').rstrip('/')
@@ -146,6 +147,8 @@ def main():
     use_admittance = rospy.get_param('~use_admittance', False)
     if not isinstance(use_admittance, bool):
         raise ValueError('~use_admittance must be a boolean')
+    if step < 0 and use_admittance:
+        raise ValueError('Negative step_deg requires admittance off. Active admittance treats negative jogs as withdrawal.')
     motion = MotionClient(prefix)
     tare = rospy.Publisher(prefix + '/admittance_tare', Empty, queue_size=1)
     enable = rospy.Publisher(ns + '/perching/admittance_enable', Bool, queue_size=1)
@@ -190,6 +193,13 @@ def main():
         for number in range(1, count + 1):
             if rospy.is_shutdown() or interrupted.is_set():
                 return
+            if step < 0:
+                with motion.lock:
+                    status = motion.status
+                if status is None or time.monotonic() - status[0] > feedback_timeout:
+                    raise RuntimeError('Fresh navigator feedback required for negative pitch feed.')
+                if status[1].get('admittance_enabled') != '0':
+                    raise RuntimeError('Negative pitch feed requires confirmed disabled admittance.')
             motion.send(session, RollYawMotion.JOG, step)
             deadline = time.monotonic() + timeout
             best_remaining = math.inf
