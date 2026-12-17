@@ -28,6 +28,7 @@
   <arg name="multilink_perching" default="false" />
   <arg name="pitch_only_perching" default="false" />
   <arg name="roll_yaw_perching" default="false" />
+  <arg name="saw_reverse" default="true" />
   <!-- Reference admittance uses the existing CoG wrench estimator and ordinary PID. -->
   <arg name="perching_admittance" default="false" />
   <arg name="multilink_secondary" default="roll" />
@@ -77,6 +78,7 @@
    <rosparam file="$(arg config_dir)/NavigationConfig.yaml" command="load" />
    <!-- Fixed internal selectors preserve the public flags and their guard. -->
    <arg name="beetle_perching_profile" value="$(eval 'baseline' if arg('airframe') != 'beetle' else ('pitch_only' if arg('pitch_only_perching') else ('active_pitch_' + arg('multilink_secondary') if arg('multilink_perching') else ('roll_yaw' if arg('roll_yaw_perching') else 'baseline'))))"/>
+   <arg name="beetle_saw_profile" value="$(eval 'saw_reverse' if arg('saw_reverse') else 'saw')"/>
    <rosparam file="$(arg config_dir)/beetle/Perching.yaml" command="load" subst_value="true"/>
    <group if="$(eval arg('airframe') == 'beetle')">
      <group unless="$(eval arg('beetle_perching_profile') == 'baseline')">
@@ -113,10 +115,10 @@
   <arg name="description_mode" value="urdf" unless="$(arg simulation)" />
   <arg name="description_mode" value="gazebo" if="$(arg simulation)" />
   <include file="$(find aerial_robot_model)/launch/aerial_robot_model.launch" >
-    <arg name="model_options" value="$(arg pitch_only_model_options) use_pitch_joint_only:=true use_roll_yaw_joint:=false use_roll_joint:=false use_yaw_joint:=false use_hand:=false" if="$(arg pitch_only_perching)"/>
-    <arg name="model_options" value="use_roll_yaw_joint:=true use_pitch_joint_only:=false use_roll_joint:=false use_yaw_joint:=false use_hand:=false" if="$(arg roll_yaw_perching)"/>
-    <arg name="model_options" value="$(eval 'use_roll_yaw_joint:=false use_pitch_joint_only:=false use_hand:=false use_roll_joint:=' + str(arg('multilink_secondary') == 'roll').lower() + ' use_yaw_joint:=' + str(arg('multilink_secondary') == 'yaw').lower())" if="$(arg multilink_perching)"/>
-    <arg name="model_options" value="use_roll_yaw_joint:=false use_pitch_joint_only:=false use_roll_joint:=false use_yaw_joint:=false use_hand:=true" if="$(eval arg('airframe') == 'beetle' and not (arg('roll_yaw_perching') or arg('pitch_only_perching') or arg('multilink_perching')))"/>
+    <arg name="model_options" value="saw_reverse:=$(arg saw_reverse) $(arg pitch_only_model_options) use_pitch_joint_only:=true use_roll_yaw_joint:=false use_roll_joint:=false use_yaw_joint:=false use_hand:=false" if="$(arg pitch_only_perching)"/>
+    <arg name="model_options" value="saw_reverse:=$(arg saw_reverse) use_roll_yaw_joint:=true use_pitch_joint_only:=false use_roll_joint:=false use_yaw_joint:=false use_hand:=false" if="$(arg roll_yaw_perching)"/>
+    <arg name="model_options" value="$(eval 'saw_reverse:=' + str(arg('saw_reverse')).lower() + ' use_roll_yaw_joint:=false use_pitch_joint_only:=false use_hand:=false use_roll_joint:=' + str(arg('multilink_secondary') == 'roll').lower() + ' use_yaw_joint:=' + str(arg('multilink_secondary') == 'yaw').lower())" if="$(arg multilink_perching)"/>
+    <arg name="model_options" value="saw_reverse:=$(arg saw_reverse) use_roll_yaw_joint:=false use_pitch_joint_only:=false use_roll_joint:=false use_yaw_joint:=false use_hand:=true" if="$(eval arg('airframe') == 'beetle' and not (arg('roll_yaw_perching') or arg('pitch_only_perching') or arg('multilink_perching')))"/>
     <arg name="headless" value="$(arg headless)" />
     <arg name="robot_model" value="$(find gimbalrotor)/robots/$(arg airframe)/gimbalrotor.$(arg description_mode).xacro"/>
     <arg name="robot_ns" value="$(arg robot_ns)" />
