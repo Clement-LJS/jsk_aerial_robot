@@ -149,6 +149,8 @@ void IMUOnboard::magInit(void)
 
 uint8_t IMUOnboard::checkExternalMag(void)
 {
+  if (!hi2c_) return INTERNAL_MAG;
+
   HAL_Delay(4000); // wait for the setup of the Blox M8N module, especially for winter
   uint8_t val[2];
   int i2c_status = 1;

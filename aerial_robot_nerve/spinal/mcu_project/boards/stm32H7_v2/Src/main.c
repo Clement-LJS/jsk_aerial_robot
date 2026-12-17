@@ -273,7 +273,8 @@ int main(void)
   FlashMemory::read();
 #endif
 
-  imu_.init(&hspi1, &hi2c3, &nh_, IMUCS_GPIO_Port, IMUCS_Pin, LED0_GPIO_Port, LED0_Pin);
+  I2C_HandleTypeDef* external_mag_i2c = SAW_INA228_FLAG ? nullptr : &hi2c3;
+  imu_.init(&hspi1, external_mag_i2c, &nh_, IMUCS_GPIO_Port, IMUCS_Pin, LED0_GPIO_Port, LED0_Pin);
   IMU_ROS_CMD::init(&nh_);
   IMU_ROS_CMD::addImu(&imu_);
   baro_.init(&hi2c1, &nh_, BAROCS_GPIO_Port, BAROCS_Pin);
@@ -1211,7 +1212,7 @@ enum Ina228Context { None, Startup, Retry, Periodic, Sample };
 #ifdef DEBUG
 struct alignas(32) Ina228Debug
 {
-  enum StartupState { NotRun, ExternalMag, Probed };
+  enum StartupState { NotRun, Probed };
   struct
   {
     StartupState state;
@@ -1326,7 +1327,7 @@ static void logIna228Attempt(const char* context, bool initialization, bool conf
                     context, steps[d.step], write ? "write" : "read", unsigned(d.reg), unsigned(d.bytes),
                     write ? "intended" : "value", value, statuses[d.status], static_cast<unsigned long>(d.error));
     }
-  if (nh_.connected() && !FlashMemory::isLock()) nh_.logwarn(message);
+  if (nh_.connected() && !FlashMemory::isLock()) nh_.logerror(message);
 #ifdef DEBUG
   if (d.status != HAL_OK && nh_.connected() && !FlashMemory::isLock())
     {
@@ -1345,48 +1346,19 @@ static void sawMeasurementTask(void const * argument)
   const uint32_t config_interval_ms = 1000;
   const uint32_t rate_interval_ms = 5000;
 
-  Ina228Context pending = None;
   static char message[128];
-  const char* disabled_reason = nullptr;
-  bool configured = false;
-  // External magnetometer selection takes precedence over the optional I2C3 monitor.
-  if (imu_.usesExternalMag())
-    {
-      disabled_reason = "INA228 disabled: I2C3 reserved for external magnetometer";
+  const auto startup_result = saw_monitor_.init();
+  bool configured = startup_result == INA228::InitResult::Ready;
+  Ina228Context pending = Startup;
 #ifdef DEBUG
-      ina228_debug_.startup.state = Ina228Debug::ExternalMag;
-      cleanIna228Debug();
+  ina228_debug_.startup.state = Ina228Debug::Probed;
+  ina228_debug_.startup.result = startup_result;
+  ina228_debug_.startup.diagnostics = saw_monitor_.diagnostics();
+  captureIna228State(pending, configured);
 #endif
-    }
-  else
-    {
-      const auto result = saw_monitor_.init();
-      pending = Startup;
-      if (result == INA228::InitResult::NoResponse)
-        disabled_reason = "INA228 disabled: no response to ID probe";
-      else if (result == INA228::InitResult::UnsupportedDevice)
-        disabled_reason = "INA228 disabled: unsupported I2C device ID";
-      configured = result == INA228::InitResult::Ready;
-#ifdef DEBUG
-      ina228_debug_.startup.state = Ina228Debug::Probed;
-      ina228_debug_.startup.result = result;
-      ina228_debug_.startup.diagnostics = saw_monitor_.diagnostics();
-      captureIna228State(pending, configured);
-#endif
-    }
-
-  if (disabled_reason)
-    {
-      while (!nh_.connected() || FlashMemory::isLock()) osDelay(100);
-      nh_.logwarn(disabled_reason);
-      if (pending == Startup) logIna228Attempt("startup", true, false, message);
-      osThreadTerminate(osThreadGetId());
-      return;
-    }
 
   bool fault_reported = false;
   bool retry_config_reported = false;
-  static INA228::Diagnostics last_failure{};
   uint32_t last_failure_log = 0;
   uint32_t last_poll = osKernelSysTick();
   uint32_t last_config_check = last_poll;
@@ -1400,14 +1372,14 @@ static void sawMeasurementTask(void const * argument)
       osDelay(elapsed < poll_interval_ms ? poll_interval_ms - elapsed : poll_interval_ms);
       last_poll = osKernelSysTick();
 
-      if (!nh_.connected() || FlashMemory::isLock())
+      // Keep probing offline and retain the latest attempt for ROS diagnostics.
+      if (FlashMemory::isLock() || (configured && !nh_.connected()))
         {
           osDelay(100);
           continue;
         }
 
-      // No transaction can overwrite the pending evidence before this point.
-      if (pending != None)
+      if (pending != None && nh_.connected())
         {
           static const char* const contexts[] = {"", "startup", "retry", "periodic", "sample"};
           if (configured)
@@ -1416,20 +1388,12 @@ static void sawMeasurementTask(void const * argument)
                 logIna228Attempt(contexts[pending], true, true, message);
               retry_config_reported = pending == Retry;
             }
-          else
+          else if (!fault_reported || last_poll - last_failure_log >= rate_interval_ms)
             {
-              const auto& d = saw_monitor_.diagnostics();
-              const bool changed = d.step != last_failure.step || d.status != last_failure.status ||
-                                   d.error != last_failure.error ||
-                                   (d.mask && d.values[d.step] != last_failure.values[d.step]);
-              if (!fault_reported || (changed && last_poll - last_failure_log >= rate_interval_ms))
-                {
-                  if (!fault_reported) nh_.logwarn("INA228 saw ESC measurement unavailable");
-                  logIna228Attempt(contexts[pending], pending == Startup || pending == Retry, false, message);
-                  last_failure = d;
-                  last_failure_log = last_poll;
-                  fault_reported = true;
-                }
+              if (!fault_reported) nh_.logerror("INA228 saw ESC measurement unavailable, retrying every second");
+              logIna228Attempt(contexts[pending], pending == Startup || pending == Retry, false, message);
+              last_failure_log = last_poll;
+              fault_reported = true;
             }
           pending = None;
         }
